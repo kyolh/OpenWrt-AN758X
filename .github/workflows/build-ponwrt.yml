@@ -13,7 +13,7 @@ env:
   FW_AUTHOR: 'ztb'
 # https://github.com/wuziwei/ponwrt-ZN504-HG5585F
 # https://github.com/ztb666ai/ponwrt
-  REPO_URL: ${{ github.event.inputs.source == 'pbs05/ponwrt' && 'https://github.com/pbs05/ponwrt' || 'https://github.com/ztb666ai/ponwrt' }}
+  REPO_URL: ${{ github.event.inputs.source == 'pbs05/ponwrt' && 'https://github.com/pbs05/ponwrt' || 'https://github.com/kyolh/ponwrt' }}
   FEEDS_CONF: ''
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
