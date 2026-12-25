@@ -15,6 +15,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 readonly SCRIPT_START=$(date +%s)
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly PKG_DIR="$(pwd)/package/custom"      # 绝对路径，中途 cd 不失效
 readonly PKGINFO="tmp/.packageinfo"
 
@@ -65,6 +66,41 @@ log()      { echo "[$(date '+%H:%M:%S')] $*"; }
 die()      { echo "::error::$*" >&2; exit 1; }
 group()    { echo "::group::$*"; }
 endgroup() { echo "::endgroup::"; }
+
+# ---------------------------------------------------------
+# Airoha XPON：移植 OpenONU multicast GEM RX gate（r77 基线）
+# feeds 已在 workflow 前一步更新并安装；这里仅修改驱动 feed 源码，
+# 不覆盖整个驱动，也不改动 MF / MD 的机型配置。
+# ---------------------------------------------------------
+apply_airoha_xpon_mcast_patch() {
+    local feed_dir="feeds/pon_drivers"
+    local driver_dir="$feed_dir/airoha-xpon/src"
+    local patch_file="$SCRIPT_DIR/patches/airoha-xpon-multicast-gem-gate-r77.patch"
+
+    [ -f "$patch_file" ] || die "XPON 补丁文件不存在: $patch_file"
+    [ -f "$feed_dir/airoha-xpon/Makefile" ] || die "PON 驱动 feed 未找到: $feed_dir/airoha-xpon/Makefile"
+    [ -f "$driver_dir/airoha-xpon-ploam.c" ] || die "XPON 驱动源码不完整: $driver_dir"
+
+    group "应用 Airoha XPON multicast GEM gate 补丁"
+    if git -C "$feed_dir" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+        log "  ↷ 补丁已存在，跳过重复应用"
+    else
+        if ! git -C "$feed_dir" apply --check "$patch_file"; then
+            die "XPON 补丁与当前驱动源码不匹配；已停止构建，未强行修改驱动"
+        fi
+        git -C "$feed_dir" apply "$patch_file" \
+            || die "XPON 补丁应用失败"
+        log "  ✅ 已将 multicast GEM gate 移植到 XPON 驱动"
+    fi
+
+    grep -q 'multicast_gem_rx_show' "$driver_dir/airoha-xpon-control.c" \
+        || die "XPON 补丁校验失败：缺少 multicast_gem_rx sysfs 接口"
+    grep -q 'airoha_xpon_mcast_work' "$driver_dir/airoha-xpon-ploam.c" \
+        || die "XPON 补丁校验失败：缺少 multicast GEM 定时任务"
+    endgroup
+}
+
+apply_airoha_xpon_mcast_patch
 
 # 带指数退避的重试
 retry() {
