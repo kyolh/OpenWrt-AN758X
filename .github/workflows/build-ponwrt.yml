@@ -451,7 +451,32 @@ jobs:
           #rm -rf feeds/luci/applications/luci-app-openclash
           #git clone --depth=1 -b dev https://github.com/vernesong/OpenClash.git feeds/luci/applications/luci-app-openclash
           #./scripts/feeds install -a
+      - name: Export current XPON driver source
+        if: always()
+        run: |
+          cd "$BUILD_ROOT/openwrt"
 
+          if [ ! -d feeds/pon_drivers/airoha-xpon ]; then
+            echo "XPON driver source not found"
+            exit 0
+          fi
+
+          echo "XPON driver commit:"
+          git -C feeds/pon_drivers rev-parse HEAD || true
+
+          echo "XPON driver release:"
+          grep 'PKG_RELEASE' feeds/pon_drivers/airoha-xpon/Makefile || true
+
+          tar -czf "$RUNNER_TEMP/airoha-xpon-current.tar.gz" \
+            -C feeds/pon_drivers airoha-xpon
+
+      - name: Upload current XPON driver source
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: airoha-xpon-current
+          path: ${{ runner.temp }}/airoha-xpon-current.tar.gz
+          if-no-files-found: warn
       # =========================================================
       # 5. diy-part1.sh —— 拉取可选插件
       # =========================================================
