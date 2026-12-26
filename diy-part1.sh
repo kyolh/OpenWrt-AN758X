@@ -69,14 +69,26 @@ endgroup() { echo "::endgroup::"; }
 # 带指数退避的重试
 retry() {
     local attempts=$1 max=$2; shift 2
+    local rc=1
+
     while (( attempts <= max )); do
-        if "$@"; then return 0; fi
-        local rc=$?
-        log "  ↻ 第 ${attempts}/${max} 次失败（rc=${rc}），${attempts}0s 后重试…"
+        if "$@"; then
+            return 0
+        else
+            rc=$?
+        fi
+
+        if (( attempts >= max )); then
+            log "  ✗ 已重试 ${max} 次，最终失败（rc=${rc}）"
+            return "$rc"
+        fi
+
+        log "  ↻ 第 ${attempts}/${max} 次失败（rc=${rc}），$(( attempts * 10 ))s 后重试…"
         sleep $(( attempts * 10 ))
         attempts=$(( attempts + 1 ))
     done
-    return 1
+
+    return "$rc"
 }
 
 # git clone：正确处理退出码，日志写文件，失败时全量输出
@@ -330,15 +342,55 @@ else
     # --- 2. 查询最新 release（含 pre-release / rc）---
     #    releases/latest 只返回正式版会漏掉 rc，故用列表接口取第一个
     API_URL="https://api.github.com/repos/${HONK_REPO}/releases?per_page=5"
-    # Actions 环境自带 token，可提升 API 限额（60/h → 1000/h）
+
+    # 公开仓库无需 Token；若 workflow 显式传入 Token，则用于提高 API 限额。
     AUTH_ARGS=()
     if [ -n "${GITHUB_TOKEN:-}" ]; then
         AUTH_ARGS=(-H "Authorization: Bearer $GITHUB_TOKEN")
     elif [ -n "${GH_TOKEN:-}" ]; then
         AUTH_ARGS=(-H "Authorization: Bearer $GH_TOKEN")
     fi
-    JSON="$(retry 1 3 curl -fsSL "${AUTH_ARGS[@]}" "$API_URL")" \
-        || die "GitHub API 请求失败: $API_URL"
+
+    # 先保存响应正文并检查 HTTP 状态，避免 403 响应被交给 JSON 解析器。
+    API_FILE="/tmp/honk_releases.json"
+    API_OK=0
+
+    for attempt in 1 2 3; do
+        CURL_RC=0
+
+        HTTP_CODE="$(curl -sS -L -o "$API_FILE" -w '%{http_code}' \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            "${AUTH_ARGS[@]}" "$API_URL")" || CURL_RC=$?
+
+        if [[ "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
+            if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$API_FILE" 2>/dev/null; then
+                API_OK=1
+                break
+            fi
+
+            die "GitHub API 返回 HTTP ${HTTP_CODE}，但响应不是有效 JSON；响应开头：$(head -c 300 "$API_FILE" 2>/dev/null)"
+        fi
+
+        API_MESSAGE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("message", "") if isinstance(d,dict) else "")' "$API_FILE" 2>/dev/null || true)"
+
+        if [ "$HTTP_CODE" = "403" ]; then
+            die "GitHub API HTTP 403：${API_MESSAGE:-未提供错误说明}。公开仓库不要求个人 Token；如遇 API 限流，可在执行本脚本的 Actions step 显式传入 GITHUB_TOKEN。"
+        elif [ "$HTTP_CODE" = "401" ]; then
+            die "GitHub API HTTP 401：Token 无效或权限不足。请检查 workflow 传入的 GITHUB_TOKEN。"
+        elif [[ "$HTTP_CODE" =~ ^4[0-9][0-9]$ ]] && [ "$HTTP_CODE" != "429" ]; then
+            die "GitHub API 请求失败：HTTP ${HTTP_CODE}；${API_MESSAGE:-无错误正文}"
+        fi
+
+        if (( attempt < 3 )); then
+            log "  ↻ GitHub API 请求失败（HTTP ${HTTP_CODE:-未知}，curl rc=${CURL_RC}），$(( attempt * 10 ))s 后重试…"
+            sleep $(( attempt * 10 ))
+        fi
+    done
+
+    [ "$API_OK" -eq 1 ] || die "GitHub API 连续请求失败（HTTP ${HTTP_CODE:-未知}，curl rc=${CURL_RC}）：$API_URL"
+
+    JSON="$(cat "$API_FILE")"
 
     # --- 3. 解析 JSON：写入临时 py 文件执行，结果落盘为独立文件 ---
     # 选择规则（-6.12-/-6.6- 表示"适用于该内核及以上"，BPF CO-RE 高版本兼容）：
