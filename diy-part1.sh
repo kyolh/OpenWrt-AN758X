@@ -71,13 +71,13 @@ endgroup() { echo "::endgroup::"; }
 # Airoha XPON：multicast GEM RX gate（pbs05/ponwrt XPON r72）
 # feeds 已在 workflow 前一步更新并安装；仅修改 XPON 驱动 feed，
 # 不覆盖整个驱动，不改动 MF / MD 机型配置。
-# 目标 feed commit: bea1486fc63c4ad4c381fb179848b64b1a64e04b
+# 目标 feed commit: 342bb3ae83251e93ef39e12a5885baa31c44855a
 # ---------------------------------------------------------
 apply_airoha_xpon_mcast_patch() {
     local feed_dir="feeds/pon_drivers"
     local driver_dir="$feed_dir/airoha-xpon/src"
     local patch_file="$SCRIPT_DIR/patches/airoha-xpon-r72-multicast-gem-rx-gate.patch"
-    local expected_commit="bea1486fc63c4ad4c381fb179848b64b1a64e04b"
+    local expected_commit="342bb3ae83251e93ef39e12a5885baa31c44855a"
     local actual_commit=""
 
     [ -f "$patch_file" ] || die "XPON r72 补丁文件不存在: $patch_file"
