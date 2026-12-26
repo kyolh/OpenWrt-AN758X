@@ -1093,6 +1093,7 @@ jobs:
           rm -f build_dir/target-aarch64_cortex-a53_musl/ddns-go-*./built
           rm -f dl/honk-core-*.tar.gz
 
+
           success=0
 
           for i in 1 2 3; do
@@ -1103,79 +1104,71 @@ jobs:
             rc=${PIPESTATUS[0]}
             set -e
 
-            if [ "$rc" -eq 0 ]; then
+            # 同时检查 Make 退出码和日志中的下载错误
+            if [ "$rc" -eq 0 ] && \
+               ! grep -Eiq \
+               'ERROR: .*failed to build|make package/download: build failed|download failed|make(\[[0-9]+\])?: \*\*\*' \
+               "download-$i.log"; then
+
               success=1
-              echo "✅ 软件包下载成功"
+              echo "✅ 软件包下载成功，未发现失败记录"
               break
             fi
 
-            echo "::warning::第 $i 次软件包下载失败"
+            echo "::warning::第 $i 次下载检测到失败"
+
+            # 每次失败后立即生成诊断报告
+            REPORT="download-error-report.txt"
+
+            {
+              echo "OpenWrt Download Diagnostic Report"
+              echo "Date: $(date -u)"
+              echo "Attempt: $i"
+              echo "Make exit code: $rc"
+              echo "========================================"
+
+              echo ""
+              echo "一、所有错误及失败信息"
+              grep -Ein \
+                'error|failed|failure|fatal|not found|404|403|500|502|503|504|timeout|timed out|connection refused|could not resolve|unable to resolve|hash mismatch|checksum|verification failed|bad gateway|network is unreachable|no route to host|SSL certificate|certificate problem|repository not found|authentication failed|permission denied' \
+                "download-$i.log" || true
+
+              echo ""
+              echo "二、所有下载地址及网络请求"
+              grep -Ein \
+                'https?://[^[:space:]\"<>]+|git@[^[:space:]\"<>]+|Downloading|Connecting to|Cloning into|fetching|Fetching|wget|curl' \
+                "download-$i.log" || true
+
+              echo ""
+              echo "三、Make 失败记录"
+              grep -Ein \
+                'ERROR:|failed to build|download failed|make.*Error|make.*error|Error [0-9]+' \
+                "download-$i.log" || true
+
+              echo ""
+              echo "四、完整日志末尾"
+              tail -n 150 "download-$i.log"
+
+              echo ""
+              echo "五、不完整下载文件"
+              find dl -type f -size -1024c -exec ls -lh {} \; 2>/dev/null || true
+
+            } | tee "$REPORT"
+
+            # 上传当前诊断报告，避免等到三次结束
+            echo "诊断报告已更新: $REPORT"
 
             if [ "$i" -lt 3 ]; then
+              echo "5 秒后重新尝试下载"
               sleep 5
             fi
           done
 
           if [ "$success" -ne 1 ]; then
-            echo ""
-            echo "================================================="
-            echo "          下载故障完整诊断报告"
-            echo "================================================="
-
-            REPORT="download-error-report.txt"
-            touch "$REPORT"
-
-            {
-              echo "OpenWrt Download Diagnostic Report"
-              echo "Date: $(date -u)"
-              echo "========================================"
-              echo ""
-              echo "一、所有下载错误及失败信息"
-              echo "----------------------------------------"
-
-              grep -Ein \
-                'error|failed|failure|fatal|not found|404|403|500|502|503|504|timeout|timed out|connection refused|could not resolve|unable to resolve|hash mismatch|checksum|verification failed|bad gateway|network is unreachable|no route to host|SSL certificate|certificate problem|repository not found|authentication failed|permission denied' \
-                download-*.log || true
-
-              echo ""
-              echo "二、所有下载地址及相关网络请求"
-              echo "----------------------------------------"
-
-              grep -Ein \
-                'https?://[^[:space:]\"<>]+|git@[^[:space:]\"<>]+|Downloading|Connecting to|Cloning into|fetching|Fetching|wget|curl' \
-                download-*.log || true
-
-              echo ""
-              echo "三、Make 下载失败记录"
-              echo "----------------------------------------"
-
-              grep -Ein \
-                'ERROR:|failed to build|download failed|make.*Error|make.*error|Error [0-9]+' \
-                download-*.log || true
-
-              echo ""
-              echo "四、下载日志末尾"
-              echo "----------------------------------------"
-
-              for f in download-*.log; do
-                echo ""
-                echo "===== $f ====="
-                tail -n 100 "$f"
-              done
-
-              echo ""
-              echo "五、下载目录中的小文件（可能是不完整下载）"
-              echo "----------------------------------------"
-
-              find dl -type f -size -1024c -exec ls -lh {} \; 2>/dev/null || true
-
-            } | tee "$REPORT"
-
-            echo ""
-            echo "::error::软件包下载失败，完整诊断报告已生成"
-
+            echo "::error::三次下载检测均未通过，终止构建"
             exit 1
           fi
+
           # 清理下载失败残留的小文件
           find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
           find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
