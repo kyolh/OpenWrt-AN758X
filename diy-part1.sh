@@ -94,7 +94,7 @@ echo "======================================"
 apply_airoha_xpon_mcast_patch() {
     local feed_dir="feeds/pon_drivers"
     local driver_dir="$feed_dir/airoha-xpon/src"
-    local patch_file="$SCRIPT_DIR/patches/airoha-xpon-r72-multicast-gem-rx-gate.patch"
+    local patch_file="$SCRIPT_DIR/patches/airoha-xpon-r77-multicast-gem-rx-gate.patch"
     local expected_commit="342bb3ae83251e93ef39e12a5885baa31c44855a"
     local actual_commit=""
 
@@ -107,7 +107,7 @@ apply_airoha_xpon_mcast_patch() {
     [ "$actual_commit" = "$expected_commit" ] \
         || die "XPON feed 版本不匹配：期望 $expected_commit，实际 $actual_commit；未修改驱动"
 
-    group "应用 Airoha XPON r72 multicast GEM RX gate 补丁"
+    group "应用 Airoha XPON r77 multicast GEM RX gate 补丁"
     if git -C "$feed_dir" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
         log "  ↷ r72 补丁已存在，跳过重复应用"
     else
@@ -115,8 +115,8 @@ apply_airoha_xpon_mcast_patch() {
             die "XPON r72 补丁与当前驱动源码不匹配；已停止构建，未强行修改驱动"
         fi
         git -C "$feed_dir" apply "$patch_file" \
-            || die "XPON r72 补丁应用失败"
-        log "  ✅ 已将 multicast GEM RX gate 应用到 XPON r72 驱动"
+            || die "XPON r77 补丁应用失败"
+        log "  ✅ 已将 multicast GEM RX gate 应用到 XPON r77 驱动"
     fi
 
     grep -q 'multicast_gem_rx_show' "$driver_dir/airoha-xpon-control.c" \
