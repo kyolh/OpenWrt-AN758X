@@ -521,7 +521,48 @@ jobs:
           chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
+      # =========================================================
+      # 修复 PON Userspace 的 Rust 构建规则兼容性
+      # =========================================================
+      - name: Fix PON Userspace Rust compatibility
+        run: |
+          cd "$BUILD_ROOT/openwrt"
 
+          for pkg in airoha-pon-daemons airoha-ponctl; do
+            FILE="feeds/pon_userspace/${pkg}/Makefile"
+
+            if [ ! -f "$FILE" ]; then
+              echo "::error::找不到 $FILE"
+              exit 1
+            fi
+
+            echo "===== 修复 $pkg ====="
+
+            # 切换到 PonWrt 主源码内置的 Rust helper
+            sed -i \
+              's|include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk|include $(INCLUDE_DIR)/rust-package.mk|' \
+              "$FILE"
+
+            # 迁移 Rust 构建依赖声明
+            sed -i \
+              '/^PKG_BUILD_DEPENDS:=rust\/host$/d' \
+              "$FILE"
+
+            # 禁用旧 Rust 源码下载规则
+            if ! grep -q '^PKG_SKIP_DOWNLOAD:=' "$FILE"; then
+              sed -i '/^PKG_BUILD_PARALLEL:=/a PKG_SKIP_DOWNLOAD:=1' "$FILE"
+            fi
+
+            # 更新 Rust 架构依赖变量
+            sed -i \
+              's/$(RUST_ARCH_DEPENDS)/$(RUST_PKG_DEPENDS)/g' \
+              "$FILE"
+
+            # 验证迁移结果
+            grep -nE 'rust-package.mk|PKG_BUILD_DEPENDS|PKG_SKIP_DOWNLOAD|RUST_.*DEPENDS' "$FILE"
+          done
+
+          echo "✅ PON Userspace Rust 兼容处理完成"
       # =========================================================
       # 6. 加载 .config —— 源码基座 defconfig 打底 + 机型精简配置追加
       # =========================================================
