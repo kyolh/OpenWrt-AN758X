@@ -1097,22 +1097,37 @@ jobs:
           rm -f dl/honk-core-*.tar.gz
           
           success=0
+
           for i in 1 2 3; do
             echo "===== 第 $i 次尝试: make download ====="
-            if make download -j8; then
+
+            set +e
+            make download -j8 2>&1 | tee "download-$i.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+
+            if [ "$rc" -eq 0 ]; then
               success=1
               echo "✅ 软件包下载成功"
               break
             fi
 
             echo "::warning::第 $i 次软件包下载失败"
+
             if [ "$i" -lt 3 ]; then
               sleep 5
             fi
           done
 
           if [ "$success" -ne 1 ]; then
-            echo "::error::make download 连续失败 3 次，终止构建"
+            echo ""
+            echo "========== 下载失败软件包汇总 =========="
+
+            grep -hE 'ERROR: .*failed to build|ERROR: .*download' \
+              download-*.log | sort -u || true
+
+            echo ""
+            echo "::error::检测到软件包下载失败，终止构建"
             exit 1
           fi
           # 清理下载失败残留的小文件
