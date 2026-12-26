@@ -13,7 +13,7 @@ env:
   FW_AUTHOR: 'ztb'
 # https://github.com/wuziwei/ponwrt-ZN504-HG5585F
 # https://github.com/ztb666ai/ponwrt
-  REPO_URL: ${{ github.event.inputs.source == 'pbs05/ponwrt' && 'https://github.com/pbs05/ponwrt' || 'https://github.com/kyolh/ponwrt' }}
+  REPO_URL: ${{ github.event.inputs.source == 'pbs05/ponwrt' && 'https://github.com/pbs05/ponwrt' || 'https://github.com/ztb666ai/ponwrt' }}
   FEEDS_CONF: ''
   DIY_P1_SH: diy-part1.sh
   DIY_P2_SH: diy-part2.sh
@@ -451,32 +451,7 @@ jobs:
           #rm -rf feeds/luci/applications/luci-app-openclash
           #git clone --depth=1 -b dev https://github.com/vernesong/OpenClash.git feeds/luci/applications/luci-app-openclash
           #./scripts/feeds install -a
-      - name: Export current XPON driver source
-        if: always()
-        run: |
-          cd "$BUILD_ROOT/openwrt"
 
-          if [ ! -d feeds/pon_drivers/airoha-xpon ]; then
-            echo "XPON driver source not found"
-            exit 0
-          fi
-
-          echo "XPON driver commit:"
-          git -C feeds/pon_drivers rev-parse HEAD || true
-
-          echo "XPON driver release:"
-          grep 'PKG_RELEASE' feeds/pon_drivers/airoha-xpon/Makefile || true
-
-          tar -czf "$RUNNER_TEMP/airoha-xpon-current.tar.gz" \
-            -C feeds/pon_drivers airoha-xpon
-
-      - name: Upload current XPON driver source
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: airoha-xpon-current
-          path: ${{ runner.temp }}/airoha-xpon-current.tar.gz
-          if-no-files-found: warn
       # =========================================================
       # 5. diy-part1.sh —— 拉取可选插件
       # =========================================================
@@ -790,71 +765,120 @@ jobs:
       #     这里在 defconfig 之后显式拦截。
       # =========================================================
       - name: Verify proxy variant core packages
-#        if: env.BUILD_SCOPE != 'toolchain-only'
-        if: env.BUILD_SCOPE != 'toolchain-only' && env.PROXY_VARIANT == 'bare' && env.PROXY_VARIANT != ''
+        if: env.BUILD_SCOPE != 'toolchain-only'
         run: |
           cd "$BUILD_ROOT/openwrt"
-          case "$PROXY_VARIANT" in
-              openclash)        CORE_PKGS="luci-app-openclash" ;;
-              daeuniverse-dae)  CORE_PKGS="luci-app-daeuniverse" ;;
-              daeuniverse-honk) CORE_PKGS="luci-app-daeuniverse" ;;
-              daeuniverse-both) CORE_PKGS="luci-app-daeuniverse" ;;
-              *)                CORE_PKGS="" ;;
-            esac
-          if [ -z "$CORE_PKGS" ]; then
-            echo "bare 变体无需校验"
-            exit 0
-          fi
+          set -euo pipefail
+          CORE_PKGS=""
+          case "${PROXY_VARIANT:-bare}" in
+            openclash)
+              CORE_PKGS="luci-app-openclash"
+              ;;
+            daeuniverse-dae)
+              CORE_PKGS="luci-app-daeuniverse"
+              grep -q '^CONFIG_DAEU_WITH_DAE=y$' .config || {
+                echo "::error::dae 变体未启用 CONFIG_DAEU_WITH_DAE"
+                exit 1
+              }
+              ;;
+            daeuniverse-honk)
+              CORE_PKGS="luci-app-daeuniverse"
+              grep -q '^CONFIG_DAEU_WITH_HONK=y$' .config || {
+                echo "::error::HONK 变体未启用 CONFIG_DAEU_WITH_HONK"
+                exit 1
+              }
+              grep -q '^CONFIG_PACKAGE_kmod-nft-queue=y$' .config || {
+                echo "::error::HONK 变体缺少 kmod-nft-queue"
+                exit 1
+              }
+              ;;
+            daeuniverse-both)
+              CORE_PKGS="luci-app-daeuniverse"
+              grep -q '^CONFIG_DAEU_WITH_DAE=y$' .config || {
+                echo "::error::双核心变体未启用 DAE"
+                exit 1
+              }
+              grep -q '^CONFIG_DAEU_WITH_HONK=y$' .config || {
+                echo "::error::双核心变体未启用 HONK"
+                exit 1
+              }
+              grep -q '^CONFIG_PACKAGE_kmod-nft-queue=y$' .config || {
+                echo "::error::双核心变体缺少 kmod-nft-queue"
+                exit 1
+              }
+              ;;
+            bare)
+              echo "bare 变体无需代理包校验"
+              exit 0
+              ;;
+            *)
+              echo "::error::未知 PROXY_VARIANT: ${PROXY_VARIANT:-<unset>}"
+              exit 1
+              ;;
+          esac
           MISS=""
-          for p in $CORE_PKGS; do
-            grep -q "^CONFIG_PACKAGE_${p}=y" .config || MISS="$MISS $p"
+          for pkg in $CORE_PKGS; do
+            grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config || MISS="$MISS $pkg"
           done
           if [ -n "$MISS" ]; then
-            echo "::error::以下变体核心包在 defconfig 后缺失:$MISS"
-            echo "        可能原因: diy-part1.sh 未拉取该变体所在的 feed"
+            echo "::error::defconfig 后缺少代理核心包:$MISS"
+            echo "        检查 diy-part1.sh 包索引、feed 和 .config 选择。"
             exit 1
           fi
-          echo "✅ 代理变体核心包校验通过: $CORE_PKGS"
+          echo "✅ 代理变体配置校验通过: ${PROXY_VARIANT} (${CORE_PKGS})"
 
       # =========================================================
-      # 9.5 下载工具链源码 —— 必须在编工具链之前
-      #     报错 "Can't open dl/musl-1.2.6.tar.gz" 就是这一步缺失导致的：
-      #     make toolchain/install 不会自动补下载，只会去解压 dl 里已有的包
+      # 9.5 下载工具链源码 —— 失败必须拦截，不能带缺失源码继续编译
       # =========================================================
       - name: Download toolchain sources
         run: |
           cd "$BUILD_ROOT/openwrt"
+          set -Eeuo pipefail
 
-          for i in 1 2 3; do
-            echo "===== 第 $i 次尝试: tools/toolchain download ====="
-            if make tools/download toolchain/download -j8; then
-              echo "✅ 下载完成"
+          success=0
+          for i in 1 2 3 4 5; do
+            echo "===== 第 $i/5 次下载工具链源码 ====="
+            if make tools/download toolchain/download -j4 V=s; then
+              success=1
+              echo "✅ tools/toolchain download 执行成功"
               break
             fi
-            echo "::warning::第 $i 次下载失败，5 秒后重试"
-            sleep 5
-          done
 
-          # 清理下载失败残留的小文件，否则解压时报 "does not look like a tar archive"
-          echo "--- 清理损坏的下载包 ---"
-          find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
-          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
-
-          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
-          ls -lh dl 2>/dev/null | head -20
-
-          # 工具链三大件强校验，缺了直接失败，别等到解压时才报
-          MISS=""
-          for pat in "musl-*.tar.gz" "gcc-*" "binutils-*"; do
-            if ! ls dl/$pat >/dev/null 2>&1; then
-              MISS="$MISS $pat"
+            echo "::warning::第 $i/5 次工具链下载失败"
+            # 清除明显不完整的下载残片，避免下一轮误用
+            find dl -type f -size -1024c -delete 2>/dev/null || true
+            if [ "$i" -lt 5 ]; then
+              delay=$((i * 15))
+              echo "等待 ${delay} 秒后重试..."
+              sleep "$delay"
             fi
           done
-          if [ -n "$MISS" ]; then
-            echo "::error::工具链源码缺失:$MISS 请检查网络或 dl 缓存"
+
+          if [ "$success" -ne 1 ]; then
+            echo "::error::工具链源码连续下载 5 次失败，停止构建"
             exit 1
           fi
-          echo "✅ 工具链源码校验通过"
+
+          echo "===== 检查 musl 工具链源码 ====="
+          MUSL_VERSION="$(sed -n 's/^PKG_VERSION:=//p' toolchain/musl/Makefile | head -n1 | tr -d '[:space:]')"
+          [ -n "$MUSL_VERSION" ] || {
+            echo "::error::无法从 toolchain/musl/Makefile 读取 musl 版本"
+            exit 1
+          }
+          MUSL_TARBALL="dl/musl-${MUSL_VERSION}.tar.gz"
+          if [ ! -s "$MUSL_TARBALL" ]; then
+            echo "::error::缺少或为空的工具链源码: $MUSL_TARBALL"
+            ls -lh dl/musl-* 2>/dev/null || true
+            exit 1
+          fi
+
+          for pat in "gcc-*" "binutils-*"; do
+            if ! compgen -G "dl/$pat" >/dev/null; then
+              echo "::error::工具链源码缺失: $pat"
+              exit 1
+            fi
+          done
+          echo "✅ 工具链源码校验通过: $MUSL_TARBALL"
 
       # =========================================================
       # 10. 恢复工具链 —— 第一优先 actions/cache
@@ -1073,15 +1097,72 @@ jobs:
           # 这里清掉历史残留，保证这次走干净下载 （这行只是兜底，不加也能跑通。）
           rm -f dl/honk-core-*.tar.gz
           
-          for i in 1 2 3; do
-            echo "===== 第 $i 次尝试: make download ====="
-            if make download -j8; then break; fi
-            sleep 5
+          set -Eeuo pipefail
+          success=0
+          for i in 1 2 3 4 5; do
+            echo "===== 第 $i/5 次下载软件包源码 ====="
+            if make download -j4 V=s; then
+              success=1
+              echo "✅ 软件包下载完成"
+              break
+            fi
+            echo "::warning::第 $i/5 次软件包下载失败"
+            find dl -type f -size -1024c -delete 2>/dev/null || true
+            if [ "$i" -lt 5 ]; then
+              delay=$((i * 15))
+              echo "等待 ${delay} 秒后重试..."
+              sleep "$delay"
+            fi
           done
-          # 清理下载失败残留的小文件
-          find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
-          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
-          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
+          if [ "$success" -ne 1 ]; then
+            echo "::error::软件包源码连续下载 5 次失败，停止构建"
+            exit 1
+          fi
+          echo "dl 目录共 $(find dl -maxdepth 1 -type f | wc -l) 个文件"
+
+      # =========================================================
+      # 17.5 HONK host toolchain：仅 HONK / 双核心变体需要
+      # HONK 的 build_honk_core.sh 会校验预编译产物；无匹配 stamp 时会从源码构建。
+      # 因此不再塞入外部 honk-core 二进制，改为安装完整且匹配上游的构建工具。
+      # =========================================================
+      - name: Setup Rust toolchain for HONK
+        if: env.BUILD_SCOPE != 'toolchain-only' && (env.PROXY_VARIANT == 'daeuniverse-honk' || env.PROXY_VARIANT == 'daeuniverse-both')
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Zig compiler for HONK
+        if: env.BUILD_SCOPE != 'toolchain-only' && (env.PROXY_VARIANT == 'daeuniverse-honk' || env.PROXY_VARIANT == 'daeuniverse-both')
+        uses: mlugg/setup-zig@v2
+        with:
+          version: latest
+
+      - name: Install HONK build dependencies
+        if: env.BUILD_SCOPE != 'toolchain-only' && (env.PROXY_VARIANT == 'daeuniverse-honk' || env.PROXY_VARIANT == 'daeuniverse-both')
+        run: |
+          set -Eeuo pipefail
+          command -v rustc
+          command -v cargo
+          command -v zig
+          zig version
+
+          # cargo-zigbuild 用于 HONK 的 musl 交叉构建。
+          cargo install cargo-zigbuild --locked
+
+          HONK_DIR="$BUILD_ROOT/openwrt/package/custom/honk"
+          [ -d "$HONK_DIR/honk-src" ] || {
+            echo "::error::HONK 源码目录不存在: $HONK_DIR/honk-src"
+            exit 1
+          }
+          TOOLCHAIN_SCRIPT="$(find "$HONK_DIR" -maxdepth 3 -type f -name honk_toolchain.sh -print -quit)"
+          [ -n "$TOOLCHAIN_SCRIPT" ] || {
+            echo "::error::当前 daeuniverse 源码中未找到 honk_toolchain.sh，无法安装上游 pin 的 bpf-linker"
+            exit 1
+          }
+          echo "使用上游工具链脚本: $TOOLCHAIN_SCRIPT"
+          bash "$TOOLCHAIN_SCRIPT"
+
+          command -v cargo-zigbuild
+          command -v bpf-linker
+          echo "✅ HONK Rust / Zig / cargo-zigbuild / bpf-linker 工具链就绪"
 
       # =========================================================
       # 18. 编译固件
