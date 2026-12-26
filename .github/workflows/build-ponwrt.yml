@@ -1080,6 +1080,112 @@ jobs:
           && contains(github.event.action, 'ssh')
 
       # =========================================================
+      # 17. 下载软件包（并行下载 + 全量错误诊断）
+      # =========================================================
+      - name: Download packages
+        id: package
+        if: env.BUILD_SCOPE != 'toolchain-only'
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+
+          echo "=== Purging stale Go module caches ==="
+          rm -rf dl/go-mod-cache
+          rm -f build_dir/target-aarch64_cortex-a53_musl/ddns-go-*./built
+          rm -f dl/honk-core-*.tar.gz
+
+          success=0
+
+          for i in 1 2 3; do
+            echo "===== 第 $i 次尝试: make download ====="
+
+            set +e
+            make download -j8 2>&1 | tee "download-$i.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+
+            if [ "$rc" -eq 0 ]; then
+              success=1
+              echo "✅ 软件包下载成功"
+              break
+            fi
+
+            echo "::warning::第 $i 次软件包下载失败"
+
+            if [ "$i" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+
+          if [ "$success" -ne 1 ]; then
+            echo ""
+            echo "================================================="
+            echo "          下载故障完整诊断报告"
+            echo "================================================="
+
+            REPORT="download-error-report.txt"
+            touch "$REPORT"
+
+            {
+              echo "OpenWrt Download Diagnostic Report"
+              echo "Date: $(date -u)"
+              echo "========================================"
+              echo ""
+              echo "一、所有下载错误及失败信息"
+              echo "----------------------------------------"
+
+              grep -Ein \
+                'error|failed|failure|fatal|not found|404|403|500|502|503|504|timeout|timed out|connection refused|could not resolve|unable to resolve|hash mismatch|checksum|verification failed|bad gateway|network is unreachable|no route to host|SSL certificate|certificate problem|repository not found|authentication failed|permission denied' \
+                download-*.log || true
+
+              echo ""
+              echo "二、所有下载地址及相关网络请求"
+              echo "----------------------------------------"
+
+              grep -Ein \
+                'https?://[^[:space:]\"<>]+|git@[^[:space:]\"<>]+|Downloading|Connecting to|Cloning into|fetching|Fetching|wget|curl' \
+                download-*.log || true
+
+              echo ""
+              echo "三、Make 下载失败记录"
+              echo "----------------------------------------"
+
+              grep -Ein \
+                'ERROR:|failed to build|download failed|make.*Error|make.*error|Error [0-9]+' \
+                download-*.log || true
+
+              echo ""
+              echo "四、下载日志末尾"
+              echo "----------------------------------------"
+
+              for f in download-*.log; do
+                echo ""
+                echo "===== $f ====="
+                tail -n 100 "$f"
+              done
+
+              echo ""
+              echo "五、下载目录中的小文件（可能是不完整下载）"
+              echo "----------------------------------------"
+
+              find dl -type f -size -1024c -exec ls -lh {} \; 2>/dev/null || true
+
+            } | tee "$REPORT"
+
+            echo ""
+            echo "::error::软件包下载失败，完整诊断报告已生成"
+
+            exit 1
+          fi
+          # 清理下载失败残留的小文件
+          find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
+          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
+
+          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
+
+
+          
+
+      # =========================================================
       # 17. 下载软件包（defconfig 已在步骤 9 执行，此处不再重复）
       # =========================================================
       - name: Download packages
@@ -1134,6 +1240,18 @@ jobs:
           find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
           find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
           echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
+          
+      # =========================================================
+      # 17.2上传下载故障诊断报告
+      # =========================================================
+      - name: Upload download error report
+        if: always() && env.BUILD_SCOPE != 'toolchain-only'
+        uses: actions/upload-artifact@v5
+        with:
+          name: download-error-report
+          path: ${{ env.BUILD_ROOT }}/openwrt/download-error-report.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
       # =========================================================
       # 18. 编译固件
