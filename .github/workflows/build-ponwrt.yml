@@ -443,7 +443,19 @@ jobs:
           #rm -rf feeds/luci/applications/luci-app-openclash
           #git clone --depth=1 -b dev https://github.com/vernesong/OpenClash.git feeds/luci/applications/luci-app-openclash
           #./scripts/feeds install -a
-
+          
+          echo "===== 检查 Rust feed 文件 ====="
+          if [ -f feeds/packages/lang/rust/rust-package.mk ]; then
+            echo "✅ rust-package.mk 存在"
+          else
+            echo "::error::Rust feed 缺少 rust-package.mk"
+            echo "Rust feed 当前目录："
+            ls -lah feeds/packages/lang/rust/ || true
+            echo "Feed 配置："
+            grep -n "packages" feeds.conf.default feeds.conf 2>/dev/null || true
+            exit 1
+          fi
+          
       # =========================================================
       # 4.5 XPON r77 multicast GEM RX gate patch
       # 只对 feeds 中的 r77 驱动应用补丁；不改动其他构建流程。
