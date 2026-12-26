@@ -1094,11 +1094,25 @@ jobs:
           # 这里清掉历史残留，保证这次走干净下载 （这行只是兜底，不加也能跑通。）
           rm -f dl/honk-core-*.tar.gz
           
+          success=0
           for i in 1 2 3; do
             echo "===== 第 $i 次尝试: make download ====="
-            if make download -j8; then break; fi
-            sleep 5
+            if make download -j8; then
+              success=1
+              echo "✅ 软件包下载成功"
+              break
+            fi
+
+            echo "::warning::第 $i 次软件包下载失败"
+            if [ "$i" -lt 3 ]; then
+              sleep 5
+            fi
           done
+
+          if [ "$success" -ne 1 ]; then
+            echo "::error::make download 连续失败 3 次，终止构建"
+            exit 1
+          fi
           # 清理下载失败残留的小文件
           find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
           find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
