@@ -452,6 +452,22 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd "$BUILD_ROOT/openwrt"
+          # PonWrt 当前 feeds 默认可能停留在 XPON r72；先固定到已确认的 r77 驱动提交。
+          XPON_DRIVER_COMMIT="342bb3ae83251e93ef39e12a5885baa31c44855a"
+          XPON_FEED="feeds/pon_drivers"
+          [ -d "$XPON_FEED/.git" ] || {
+            echo "::error::XPON feed 仓库不存在：$XPON_FEED"
+            exit 1
+          }
+          git -C "$XPON_FEED" fetch --depth=1 origin "$XPON_DRIVER_COMMIT"
+          git -C "$XPON_FEED" checkout --detach FETCH_HEAD
+          ACTUAL_DRIVER_COMMIT="$(git -C "$XPON_FEED" rev-parse HEAD)"
+          [ "$ACTUAL_DRIVER_COMMIT" = "$XPON_DRIVER_COMMIT" ] || {
+            echo "::error::XPON feed commit 不匹配：$ACTUAL_DRIVER_COMMIT"
+            exit 1
+          }
+          echo "XPON driver commit pinned: $ACTUAL_DRIVER_COMMIT"
+          
           PATCH="$GITHUB_WORKSPACE/patches/airoha-xpon-r77-multicast-gem-rx-gate.patch"
           [ -s "$PATCH" ] || { echo "::error::缺少 r77 补丁: $PATCH"; exit 1; }
 
