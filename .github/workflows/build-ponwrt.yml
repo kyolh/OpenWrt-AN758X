@@ -502,6 +502,8 @@ jobs:
       # 5. diy-part1.sh —— 拉取可选插件
       # =========================================================
       - name: Pull optional plugins (diy-part1.sh)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           cd "$BUILD_ROOT/openwrt"
           chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
