@@ -67,6 +67,24 @@ die()      { echo "::error::$*" >&2; exit 1; }
 group()    { echo "::group::$*"; }
 endgroup() { echo "::endgroup::"; }
 
+#临时加入诊断
+echo "========== XPON SOURCE INFO =========="
+git -C feeds/pon_drivers rev-parse HEAD
+grep -n 'PKG_RELEASE' feeds/pon_drivers/airoha-xpon/Makefile
+
+echo "========== PLOAM HEAD =========="
+sed -n '1,45p' feeds/pon_drivers/airoha-xpon/src/airoha-xpon-ploam.c
+
+echo "========== DIAGNOSTICS =========="
+sed -n '480,530p' feeds/pon_drivers/airoha-xpon/src/airoha-xpon-diagnostics.c
+
+echo "========== PRIVATE HEADER =========="
+sed -n '230,275p' feeds/pon_drivers/airoha-xpon/src/airoha-xpon-private.h
+
+echo "========== SOURCE STATUS =========="
+git -C feeds/pon_drivers status --short
+echo "======================================"
+
 # ---------------------------------------------------------
 # Airoha XPON：multicast GEM RX gate（pbs05/ponwrt XPON r72）
 # feeds 已在 workflow 前一步更新并安装；仅修改 XPON 驱动 feed，
