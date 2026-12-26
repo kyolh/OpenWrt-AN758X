@@ -1085,97 +1085,162 @@ jobs:
       - name: Download packages
         id: package
         if: env.BUILD_SCOPE != 'toolchain-only'
+        shell: bash
         run: |
           cd "$BUILD_ROOT/openwrt"
 
-          echo "=== Purging stale Go module caches ==="
+          set -e
+
+          # 清理旧缓存（只执行一次）
           rm -rf dl/go-mod-cache
           rm -f build_dir/target-aarch64_cortex-a53_musl/ddns-go-*./built
           rm -f dl/honk-core-*.tar.gz
 
+          FULL_LOG="download-full.log"
+          REPORT="download-error-report.txt"
 
-          success=0
+          echo "===== 第一次：完整下载所有软件包 ====="
 
-          for i in 1 2 3; do
-            echo "===== 第 $i 次尝试: make download ====="
+          set +e
+          make download -j8 2>&1 | tee "$FULL_LOG"
+          FULL_RC=${PIPESTATUS[0]}
+          set -e
 
-            set +e
-            make download -j8 2>&1 | tee "download-$i.log"
-            rc=${PIPESTATUS[0]}
-            set -e
+          # 从日志中提取失败的软件包目标
+          extract_failed_targets() {
+            sed -nE \
+              's/.*ERROR: (package\/[^ ]+) failed to build\..*/\1\/download/p' \
+              "$1" | sort -u
+          }
 
-            # 同时检查 Make 退出码和日志中的下载错误
-            if [ "$rc" -eq 0 ] && \
-               ! grep -Eiq \
-               'ERROR: .*failed to build|make package/download: build failed|download failed|make(\[[0-9]+\])?: \*\*\*' \
-               "download-$i.log"; then
+          mapfile -t FAILED_TARGETS < <(extract_failed_targets "$FULL_LOG")
 
-              success=1
-              echo "✅ 软件包下载成功，未发现失败记录"
+          # 退出码为 0 且没有子包错误，才算成功
+          if [ "$FULL_RC" -eq 0 ] && [ "${#FAILED_TARGETS[@]}" -eq 0 ]; then
+            echo "✅ 全部软件包下载成功"
+            exit 0
+          fi
+
+          echo "===== 首次下载未通过 ====="
+          echo "Make exit code: $FULL_RC"
+          printf '%s\n' "${FAILED_TARGETS[@]}"
+
+          # 无法提取具体失败目标时，不盲目重新下载全部软件包
+          if [ "${#FAILED_TARGETS[@]}" -eq 0 ]; then
+            echo "❌ 无法从日志提取失败的软件包目标"
+            echo "请检查完整日志：$FULL_LOG"
+            exit 1
+          fi
+
+          # 最多重试 3 次，只重试失败的软件包
+          MAX_RETRIES=3
+          RETRY=0
+
+          while [ "${#FAILED_TARGETS[@]}" -gt 0 ] && [ "$RETRY" -lt "$MAX_RETRIES" ]; do
+            RETRY=$((RETRY + 1))
+            RETRY_LOG="download-retry-${RETRY}.log"
+            NEXT_TARGETS=()
+
+            echo "===== 第 $RETRY 次定向重试 ====="
+
+            : > "$RETRY_LOG"
+
+            for TARGET in "${FAILED_TARGETS[@]}"; do
+              [ -z "$TARGET" ] && continue
+
+              echo "===== 重试目标：$TARGET ====="
+
+              set +e
+              make "$TARGET" -j1 V=s 2>&1 | tee -a "$RETRY_LOG"
+              PACKAGE_RC=${PIPESTATUS[0]}
+              set -e
+
+              # 提取本次重试中仍然失败的软件包
+              mapfile -t CURRENT_FAILED < <(extract_failed_targets "$RETRY_LOG")
+
+              if [ "${#CURRENT_FAILED[@]}" -gt 0 ]; then
+                for ITEM in "${CURRENT_FAILED[@]}"; do
+                  if [[ ! " ${NEXT_TARGETS[*]} " =~ " ${ITEM} " ]]; then
+                    NEXT_TARGETS+=("$ITEM")
+                  fi
+                done
+              elif [ "$PACKAGE_RC" -ne 0 ]; then
+                # 命令失败但没有标准 ERROR 记录，保留原目标继续重试
+                if [[ ! " ${NEXT_TARGETS[*]} " =~ " ${TARGET} " ]]; then
+                  NEXT_TARGETS+=("$TARGET")
+                fi
+              fi
+            done
+
+            FAILED_TARGETS=("${NEXT_TARGETS[@]}")
+
+            if [ "${#FAILED_TARGETS[@]}" -eq 0 ]; then
+              echo "✅ 所有失败的软件包均已下载成功"
               break
             fi
 
-            echo "::warning::第 $i 次下载检测到失败"
+            echo "===== 仍然失败的软件包 ====="
+            printf '%s\n' "${FAILED_TARGETS[@]}"
 
-            # 每次失败后立即生成诊断报告
-            REPORT="download-error-report.txt"
-
-            {
-              echo "OpenWrt Download Diagnostic Report"
-              echo "Date: $(date -u)"
-              echo "Attempt: $i"
-              echo "Make exit code: $rc"
-              echo "========================================"
-
-              echo ""
-              echo "一、所有错误及失败信息"
-              grep -Ein \
-                'error|failed|failure|fatal|not found|404|403|500|502|503|504|timeout|timed out|connection refused|could not resolve|unable to resolve|hash mismatch|checksum|verification failed|bad gateway|network is unreachable|no route to host|SSL certificate|certificate problem|repository not found|authentication failed|permission denied' \
-                "download-$i.log" || true
-
-              echo ""
-              echo "二、所有下载地址及网络请求"
-              grep -Ein \
-                'https?://[^[:space:]\"<>]+|git@[^[:space:]\"<>]+|Downloading|Connecting to|Cloning into|fetching|Fetching|wget|curl' \
-                "download-$i.log" || true
-
-              echo ""
-              echo "三、Make 失败记录"
-              grep -Ein \
-                'ERROR:|failed to build|download failed|make.*Error|make.*error|Error [0-9]+' \
-                "download-$i.log" || true
-
-              echo ""
-              echo "四、完整日志末尾"
-              tail -n 150 "download-$i.log"
-
-              echo ""
-              echo "五、不完整下载文件"
-              find dl -type f -size -1024c -exec ls -lh {} \; 2>/dev/null || true
-
-            } | tee "$REPORT"
-
-            # 上传当前诊断报告，避免等到三次结束
-            echo "诊断报告已更新: $REPORT"
-
-            if [ "$i" -lt 3 ]; then
-              echo "5 秒后重新尝试下载"
+            if [ "$RETRY" -lt "$MAX_RETRIES" ]; then
+              echo "5 秒后重试失败的软件包..."
               sleep 5
             fi
           done
 
-          if [ "$success" -ne 1 ]; then
-            echo "::error::三次下载检测均未通过，终止构建"
-            exit 1
+          # 最终检查
+          if [ "${#FAILED_TARGETS[@]}" -eq 0 ]; then
+            echo "✅ 下载任务全部完成"
+            exit 0
           fi
 
-          # 清理下载失败残留的小文件
-          find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
-          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
+          # 生成诊断报告
+          {
+            echo "OpenWrt Download Diagnostic Report"
+            echo "Date: $(date -u)"
+            echo "Initial make exit code: $FULL_RC"
+            echo "Retry attempts: $RETRY"
+            echo "========================================"
+            echo
+            echo "一、最终失败的软件包"
+            printf '%s\n' "${FAILED_TARGETS[@]}"
+            echo
+            echo "二、所有错误及失败信息"
+            grep -nEi \
+              'ERROR:|download failed|package/download: build failed|make(\[[0-9]+\])?: \*\*\*' \
+              "$FULL_LOG" download-retry-*.log 2>/dev/null || true
+            echo
+            echo "三、首次完整下载日志末尾"
+            tail -n 120 "$FULL_LOG"
+            echo
+            echo "四、定向重试日志末尾"
+            for LOG in download-retry-*.log; do
+              [ -f "$LOG" ] || continue
+              echo "===== $LOG ====="
+              tail -n 120 "$LOG"
+            done
+          } > "$REPORT"
 
-          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
+          echo "❌ 软件包下载最终失败"
+          echo "诊断报告：$REPORT"
+          exit 1
 
+      - name: Diagnose PON package download failures
+        if: always() && env.BUILD_SCOPE != 'toolchain-only'
+        run: |
+          cd "$BUILD_ROOT/openwrt"
 
+          set +e
+
+          echo "===== airoha-pon-daemons ====="
+          make package/feeds/pon_userspace/airoha-pon-daemons/download -j1 V=s 2>&1 | tee pon-daemons-download.log
+          echo "Exit code: ${PIPESTATUS[0]}"
+
+          echo "===== airoha-ponctl ====="
+          make package/feeds/pon_userspace/airoha-ponctl/download -j1 V=s 2>&1 | tee ponctl-download.log
+          echo "Exit code: ${PIPESTATUS[0]}"
+
+      # 后面继续原来的编译步骤
           
       # =========================================================
       # 17.2上传下载故障诊断报告
@@ -1185,7 +1250,10 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: download-error-report
-          path: ${{ env.BUILD_ROOT }}/openwrt/download-error-report.txt
+          path: |
+            ${{ env.BUILD_ROOT }}/openwrt/download-error-report.txt
+            ${{ env.BUILD_ROOT }}/openwrt/download-full.log
+            ${{ env.BUILD_ROOT }}/openwrt/download-retry-*.log
           if-no-files-found: ignore
           retention-days: 7
 
