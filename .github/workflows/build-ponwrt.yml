@@ -1184,63 +1184,6 @@ jobs:
 
 
           
-
-      # =========================================================
-      # 17. 下载软件包（defconfig 已在步骤 9 执行，此处不再重复）
-      # =========================================================
-      - name: Download packages
-        id: package
-        if: env.BUILD_SCOPE != 'toolchain-only'
-        run: |
-          cd "$BUILD_ROOT/openwrt"
-
-          # Clean up corrupted or stale Go module paths before downloading for luci_DDNS-GO
-          echo "=== Purging stale Go module caches ==="
-          rm -rf dl/go-mod-cache
-          rm -f build_dir/target-aarch64_cortex-a53_musl/ddns-go-*./built
-          # honk 的下载包：diy-part1.sh 已把 PKG_HASH 从 SKIP 改成 skip，
-          # 这里清掉历史残留，保证这次走干净下载 （这行只是兜底，不加也能跑通。）
-          rm -f dl/honk-core-*.tar.gz
-          
-          success=0
-
-          for i in 1 2 3; do
-            echo "===== 第 $i 次尝试: make download ====="
-
-            set +e
-            make download -j8 2>&1 | tee "download-$i.log"
-            rc=${PIPESTATUS[0]}
-            set -e
-
-            if [ "$rc" -eq 0 ]; then
-              success=1
-              echo "✅ 软件包下载成功"
-              break
-            fi
-
-            echo "::warning::第 $i 次软件包下载失败"
-
-            if [ "$i" -lt 3 ]; then
-              sleep 5
-            fi
-          done
-
-          if [ "$success" -ne 1 ]; then
-            echo ""
-            echo "========== 下载失败软件包汇总 =========="
-
-            grep -hE 'ERROR: .*failed to build|ERROR: .*download' \
-              download-*.log | sort -u || true
-
-            echo ""
-            echo "::error::检测到软件包下载失败，终止构建"
-            exit 1
-          fi
-          # 清理下载失败残留的小文件
-          find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
-          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
-          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
-          
       # =========================================================
       # 17.2上传下载故障诊断报告
       # =========================================================
