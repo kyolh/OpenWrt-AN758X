@@ -444,17 +444,32 @@ jobs:
           #git clone --depth=1 -b dev https://github.com/vernesong/OpenClash.git feeds/luci/applications/luci-app-openclash
           #./scripts/feeds install -a
           
-          echo "===== 检查 Rust feed 文件 ====="
-          if [ -f feeds/packages/lang/rust/rust-package.mk ]; then
-            echo "✅ rust-package.mk 存在"
-          else
-            echo "::error::Rust feed 缺少 rust-package.mk"
-            echo "Rust feed 当前目录："
-            ls -lah feeds/packages/lang/rust/ || true
-            echo "Feed 配置："
-            grep -n "packages" feeds.conf.default feeds.conf 2>/dev/null || true
+          echo 
+      # "===== 检查 Rust feed 文件 ====="
+      - name: Check Rust compatibility
+        run: |
+          cd "$BUILD_ROOT/openwrt"
+
+          echo "===== 检查 PonWrt 内置 Rust helper ====="
+
+          if [ ! -f "include/rust-package.mk" ]; then
+            echo "::error::缺少 include/rust-package.mk"
             exit 1
           fi
+
+          for pkg in airoha-pon-daemons airoha-ponctl; do
+            FILE="feeds/pon_userspace/${pkg}/Makefile"
+
+            if [ ! -f "$FILE" ]; then
+              echo "::error::找不到 $FILE"
+              exit 1
+            fi
+
+            if ! grep -Fq 'include $(INCLUDE_DIR)/rust-package.mk' "$FILE"; then
+              echo "::error::$pkg 尚未切换到新的 Rust helper"
+              exit 1
+            fi
+          done
           
       # =========================================================
       # 4.5 XPON r77 multicast GEM RX gate patch
