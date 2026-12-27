@@ -511,57 +511,66 @@ jobs:
           cd "$BUILD_ROOT/openwrt"
           chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
-
+          
       # =========================================================
-      # 5.5 迁移 PON Userspace Rust helper
+      # 5.5 适配 PON Userspace 的 Rust 构建规则
       # =========================================================
       - name: Fix PON Userspace Rust compatibility
         run: |
           set -e
           cd "$BUILD_ROOT/openwrt"
 
-          if [ ! -f "include/rust-package.mk" ]; then
-            echo "::error::缺少 PonWrt 内置 include/rust-package.mk"
+          [ -f "include/rust-package.mk" ] || {
+            echo "::error::缺少 include/rust-package.mk"
             exit 1
-          fi
+          }
+
+          [ -f "include/rust-values.mk" ] || {
+            echo "::error::缺少 include/rust-values.mk"
+            exit 1
+          }
 
           for pkg in airoha-pon-daemons airoha-ponctl; do
             FILE="feeds/pon_userspace/${pkg}/Makefile"
 
-            if [ ! -f "$FILE" ]; then
+            [ -f "$FILE" ] || {
               echo "::error::找不到 $FILE"
               exit 1
-            fi
-
-            # 仅迁移仍然使用旧 Rust helper 的 Makefile
-            if grep -Fq 'include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk' "$FILE"; then
-              sed -i \
-                -e '/^PKG_BUILD_DEPENDS:=rust\/host$/d' \
-                -e 's|^include \$(TOPDIR)/feeds/packages/lang/rust/rust-package\.mk$|PKG_SKIP_DOWNLOAD:=1\ninclude $(INCLUDE_DIR)/rust-package.mk|' \
-                -e 's|\$(RUST_ARCH_DEPENDS)|$(RUST_PKG_DEPENDS)|g' \
-                "$FILE"
-            fi
-
-            # 验证迁移结果
-            grep -Fq 'include $(INCLUDE_DIR)/rust-package.mk' "$FILE" || {
-              echo "::error::$pkg 没有切换到新的 Rust helper"
-              exit 1
             }
 
-            grep -Fq '$(RUST_PKG_DEPENDS)' "$FILE" || {
-              echo "::error::$pkg Rust 依赖变量迁移失败"
+            sed -i \
+              -e '/^PKG_BUILD_DEPENDS:=rust\/host$/d' \
+              -e 's|^include \$(TOPDIR)/feeds/packages/lang/rust/rust-package\.mk$|PKG_SKIP_DOWNLOAD:=1\ninclude $(INCLUDE_DIR)/rust-package.mk|' \
+              -e 's|\$(RUST_ARCH_DEPENDS)|$(RUST_PKG_DEPENDS)|g' \
+              "$FILE"
+
+            if ! grep -Fq 'include $(INCLUDE_DIR)/rust-package.mk' "$FILE"; then
+              echo "::error::$pkg Rust helper 迁移失败"
               exit 1
-            }
+            fi
 
             if grep -Fq 'feeds/packages/lang/rust/rust-package.mk' "$FILE"; then
               echo "::error::$pkg 仍然引用旧 Rust helper"
               exit 1
             fi
+
+            if grep -Eq '^PKG_BUILD_DEPENDS:=.*rust/host' "$FILE"; then
+              echo "::error::$pkg 仍然依赖已退役的 rust/host"
+              exit 1
+            fi
+
+            grep -Fq '$(RUST_PKG_DEPENDS)' "$FILE" || {
+              echo "::error::$pkg 缺少 RUST_PKG_DEPENDS"
+              exit 1
+            }
+
+            if ! grep -q '^PKG_SKIP_DOWNLOAD:=' "$FILE"; then
+              sed -i '/^PKG_BUILD_PARALLEL:=/a PKG_SKIP_DOWNLOAD:=1' "$FILE"
+            fi
           done
 
-          # 重新安装 feed，并清除旧的软件包索引缓存
           ./scripts/feeds install -p pon_userspace -f
-          rm -f ./tmp/.packageinfo ./tmp/.config-package.in
+          rm -f tmp/.packageinfo tmp/.config-package.in
 
       # =========================================================
       # 6. 加载 .config —— 源码基座 defconfig 打底 + 机型精简配置追加
@@ -601,7 +610,24 @@ jobs:
             echo "::error::找不到机型配置 ${CONFIG_FILE}"
             exit 1
           fi
+          
+      # =========================================================
+      # 6.5 启用 PonWrt 核心预编译 Rust 工具链
+      # =========================================================
+      - name: Enable core prebuilt Rust toolchain
+        run: |
+          set -e
+          cd "$BUILD_ROOT/openwrt"
 
+          grep -Ev '^(# )?CONFIG_(DEVEL|RUST_TOOLCHAINOPTS|RUST_TOOLCHAIN_(NONE|BUILD|PREBUILT|HOST))(=| is not set)' .config > .config.rust
+          mv .config.rust .config
+
+          printf '%s\n' \
+            'CONFIG_DEVEL=y' \
+            'CONFIG_RUST_TOOLCHAINOPTS=y' \
+            'CONFIG_RUST_TOOLCHAIN_PREBUILT=y' >> .config
+
+          
       # =========================================================
       # 7. 按机型裁剪: 只保留一个 TARGET_DEVICE
       # =========================================================
