@@ -445,31 +445,7 @@ jobs:
           #./scripts/feeds install -a
           
           echo 
-      # "===== 检查 Rust feed 文件 ====="
-      - name: Check Rust compatibility
-        run: |
-          cd "$BUILD_ROOT/openwrt"
 
-          echo "===== 检查 PonWrt 内置 Rust helper ====="
-
-          if [ ! -f "include/rust-package.mk" ]; then
-            echo "::error::缺少 include/rust-package.mk"
-            exit 1
-          fi
-
-          for pkg in airoha-pon-daemons airoha-ponctl; do
-            FILE="feeds/pon_userspace/${pkg}/Makefile"
-
-            if [ ! -f "$FILE" ]; then
-              echo "::error::找不到 $FILE"
-              exit 1
-            fi
-
-            if ! grep -Fq 'include $(INCLUDE_DIR)/rust-package.mk' "$FILE"; then
-              echo "::error::$pkg 尚未切换到新的 Rust helper"
-              exit 1
-            fi
-          done
           
       # =========================================================
       # 4.5 XPON r77 multicast GEM RX gate patch
@@ -537,11 +513,17 @@ jobs:
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
       # =========================================================
-      # 修复 PON Userspace 的 Rust 构建规则兼容性
+      # 5.5 迁移 PON Userspace Rust helper
       # =========================================================
       - name: Fix PON Userspace Rust compatibility
         run: |
+          set -e
           cd "$BUILD_ROOT/openwrt"
+
+          if [ ! -f "include/rust-package.mk" ]; then
+            echo "::error::缺少 PonWrt 内置 include/rust-package.mk"
+            exit 1
+          fi
 
           for pkg in airoha-pon-daemons airoha-ponctl; do
             FILE="feeds/pon_userspace/${pkg}/Makefile"
@@ -551,33 +533,36 @@ jobs:
               exit 1
             fi
 
-            echo "===== 修复 $pkg ====="
-
-            # 切换到 PonWrt 主源码内置的 Rust helper
-            sed -i \
-              's|include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk|include $(INCLUDE_DIR)/rust-package.mk|' \
-              "$FILE"
-
-            # 迁移 Rust 构建依赖声明
-            sed -i \
-              '/^PKG_BUILD_DEPENDS:=rust\/host$/d' \
-              "$FILE"
-
-            # 禁用旧 Rust 源码下载规则
-            if ! grep -q '^PKG_SKIP_DOWNLOAD:=' "$FILE"; then
-              sed -i '/^PKG_BUILD_PARALLEL:=/a PKG_SKIP_DOWNLOAD:=1' "$FILE"
+            # 仅迁移仍然使用旧 Rust helper 的 Makefile
+            if grep -Fq 'include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk' "$FILE"; then
+              sed -i \
+                -e '/^PKG_BUILD_DEPENDS:=rust\/host$/d' \
+                -e 's|^include \$(TOPDIR)/feeds/packages/lang/rust/rust-package\.mk$|PKG_SKIP_DOWNLOAD:=1\ninclude $(INCLUDE_DIR)/rust-package.mk|' \
+                -e 's|\$(RUST_ARCH_DEPENDS)|$(RUST_PKG_DEPENDS)|g' \
+                "$FILE"
             fi
 
-            # 更新 Rust 架构依赖变量
-            sed -i \
-              's/$(RUST_ARCH_DEPENDS)/$(RUST_PKG_DEPENDS)/g' \
-              "$FILE"
-
             # 验证迁移结果
-            grep -nE 'rust-package.mk|PKG_BUILD_DEPENDS|PKG_SKIP_DOWNLOAD|RUST_.*DEPENDS' "$FILE"
+            grep -Fq 'include $(INCLUDE_DIR)/rust-package.mk' "$FILE" || {
+              echo "::error::$pkg 没有切换到新的 Rust helper"
+              exit 1
+            }
+
+            grep -Fq '$(RUST_PKG_DEPENDS)' "$FILE" || {
+              echo "::error::$pkg Rust 依赖变量迁移失败"
+              exit 1
+            }
+
+            if grep -Fq 'feeds/packages/lang/rust/rust-package.mk' "$FILE"; then
+              echo "::error::$pkg 仍然引用旧 Rust helper"
+              exit 1
+            fi
           done
 
-          echo "✅ PON Userspace Rust 兼容处理完成"
+          # 重新安装 feed，并清除旧的软件包索引缓存
+          ./scripts/feeds install -p pon_userspace -f
+          rm -f ./tmp/.packageinfo ./tmp/.config-package.in
+
       # =========================================================
       # 6. 加载 .config —— 源码基座 defconfig 打底 + 机型精简配置追加
       # =========================================================
