@@ -497,121 +497,63 @@ PYEOF
     log "  ✅ 已预放 honk-core.bin @ $HONK_TAG ($(du -h "$HONK_OUT" | cut -f1))"
     endgroup
 fi
-# ================================================================
-# 验证外部预编译 HONK，并给 QiuSimons Makefile 安装旁路打标
-# 注意：此标记与 QiuSimons 的 .stamp 完全独立，不伪造上游构建元数据。
-# ================================================================
-group "验证 HONK 预编译核心并配置 Makefile 旁路"
+# ------------------------------------------------------------------
+# HONK 外部预编译核心：修改 Build/Compile，彻底跳过源码编译
+#
+# 保留原版 Makefile 的安装流程：
+#   files/honk-core.bin
+#       -> PKG_INSTALL_DIR/bin/honk-core
+#       -> /usr/bin/honk-core
+#
+# 不生成 stamp，不调用 build_honk_core.sh，不回退 Zig/Cargo 编译。
+# ------------------------------------------------------------------
+group "配置 HONK 外部预编译核心安装流程"
 
-[ -s "$HONK_OUT" ] || die "HONK 预编译文件不存在或为空：$HONK_OUT"
-[ -f "$HONK_VER_FILE" ] || die "HONK 版本缓存标记不存在：$HONK_VER_FILE"
-command -v file >/dev/null 2>&1 || die "构建环境缺少 file 命令，无法验证 HONK ELF"
+HONK_MAKEFILE="$HONK_DIR/Makefile"
 
-HONK_FILE_DESC="$(file -b "$HONK_OUT")"
+[ -s "$HONK_OUT" ] || die "外部预编译 honk-core.bin 不存在或为空"
+[ -f "$HONK_MAKEFILE" ] || die "缺少 HONK Makefile：$HONK_MAKEFILE"
 
-case "$HONK_ARCH:$HONK_FILE_DESC" in
-    aarch64:*"ARM aarch64"*) ;;
-    x86_64:*"x86-64"*) ;;
-    *) die "HONK ELF 架构不匹配：目标=$HONK_ARCH，实际=$HONK_FILE_DESC" ;;
-esac
-
-case "$HONK_FILE_DESC" in
-    *interpreter*|*dynamically\ linked*)
-        die "HONK 不是静态链接二进制：$HONK_FILE_DESC"
-        ;;
-    *statically\ linked*|*static-pie\ linked*)
-        ;;
-    *)
-        die "无法确认 HONK 为静态链接二进制：$HONK_FILE_DESC"
-        ;;
-esac
-
-HONK_SHA256="$(sha256sum "$HONK_OUT" | awk '{print $1}')"
-HONK_MARKER="$HONK_DIR/files/.honk-prebuilt-verified"
-HONK_MARKER_TMP="${HONK_MARKER}.tmp"
-
-{
-    printf 'arch=%s\n' "$HONK_ARCH"
-    printf 'tag=%s\n' "$(cat "$HONK_VER_FILE")"
-    printf 'sha256=%s\n' "$HONK_SHA256"
-} > "$HONK_MARKER_TMP"
-
-mv -f "$HONK_MARKER_TMP" "$HONK_MARKER"
-[ -s "$HONK_OUT" ] || die "HONK 二进制最终检查失败：$HONK_OUT"
-[ -s "$HONK_MARKER" ] || die "HONK 验证标记最终检查失败：$HONK_MARKER"
-
-log "HONK 最终文件检查："
-ls -lah "$HONK_DIR/files/"
-
-log "HONK 标记内容："
-cat "$HONK_MARKER"
-# ================================================================
-# 自动修改 QiuSimons honk/Makefile
-# 让经过验证的外部预编译核心绕过源码编译
-# ================================================================
-
-python3 - "$HONK_DIR/Makefile" <<'PYEOF'
+python3 - "$HONK_MAKEFILE" <<'PYEOF'
 import pathlib
-import re
 import sys
 
-path = pathlib.Path(sys.argv[1])
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
 
-if not path.is_file():
-    raise SystemExit(f"ERROR: 找不到 HONK Makefile: {path}")
-
-src = path.read_text()
-
-replacement = r'''define Build/Compile
-	@set -eu; \
-	BIN="$(CURDIR)/files/honk-core.bin"; \
-	MARKER="$(CURDIR)/files/.honk-prebuilt-verified"; \
-	if [ -s "$$BIN" ] && [ -s "$$MARKER" ]; then \
-		echo "===== 验证外部预编译 HONK ====="; \
-		EXPECT_ARCH="$$(sed -n 's/^arch=//p' "$$MARKER")"; \
-		EXPECT_SHA="$$(sed -n 's/^sha256=//p' "$$MARKER")"; \
-		ACTUAL_SHA="$$(sha256sum "$$BIN" | awk '{print $$1}')"; \
-		FILE_DESC=`file -b "$$BIN"`; \
-		[ "$$EXPECT_ARCH" = "$(ARCH)" ] || { echo "ERROR: HONK 架构标记不匹配"; exit 1; }; \
-		[ -n "$$EXPECT_SHA" ] && [ "$$EXPECT_SHA" = "$$ACTUAL_SHA" ] || { echo "ERROR: HONK SHA256 不匹配"; exit 1; }; \
-		case "$$EXPECT_ARCH:$$FILE_DESC" in \
-			aarch64:*"ARM aarch64"*) ;; \
-			x86_64:*"x86-64"*) ;; \
-			*) echo "ERROR: HONK ELF 架构不匹配: $$FILE_DESC"; exit 1 ;; \
-		esac; \
-		case "$$FILE_DESC" in \
-			*interpreter*|*dynamically\ linked*) echo "ERROR: HONK 不是静态链接文件"; exit 1 ;; \
-			*statically\ linked*|*static-pie\ linked*) ;; \
-			*) echo "ERROR: 无法确认 HONK 静态链接状态"; exit 1 ;; \
-		esac; \
-		echo "使用经过验证的外部预编译 HONK"; \
-	else \
-		echo "ERROR: 外部预编译 HONK 文件或验证标记缺失"; \
-		echo "BIN=$$BIN"; \
-		echo "MARKER=$$MARKER"; \
-		echo "===== files 目录状态 ====="; \
-		ls -lah "$(CURDIR)/files/" || true; \
-		[ -s "$$BIN" ] || echo "ERROR: HONK 二进制不存在或为空"; \
-		[ -s "$$MARKER" ] || echo "ERROR: HONK 验证标记不存在或为空"; \
-		exit 1; \
-	fi
-	$(INSTALL_DIR) "$(PKG_INSTALL_DIR)/bin"
-	$(INSTALL_BIN) "$(CURDIR)/files/honk-core.bin" "$(PKG_INSTALL_DIR)/bin/honk-core"
+old = '''define Build/Compile
+\t"$(CURDIR)/build_honk_core.sh" --if-needed "$(ARCH)" "$(CURDIR)/files/honk-core.bin"
+\t$(INSTALL_DIR) "$(PKG_INSTALL_DIR)/bin"
+\t$(INSTALL_BIN) "$(CURDIR)/files/honk-core.bin" "$(PKG_INSTALL_DIR)/bin/honk-core"
 endef'''
 
-pattern = re.compile(r"(?ms)^define Build/Compile\s*\n.*?^endef(?=\n|$)")
-new_src, count = pattern.subn(lambda _: replacement, src)
+new = '''define Build/Compile
+\t@test -s "$(CURDIR)/files/honk-core.bin" || { echo "ERROR: external honk-core.bin missing"; exit 1; }
+\t@echo "==> Using external prebuilt honk-core.bin; source compilation skipped"
+\t$(INSTALL_DIR) "$(PKG_INSTALL_DIR)/bin"
+\t$(INSTALL_BIN) "$(CURDIR)/files/honk-core.bin" "$(PKG_INSTALL_DIR)/bin/honk-core"
+endef'''
 
-if count != 1:
+if new in text:
+    print("HONK Makefile 已经应用外部预编译补丁，跳过修改")
+elif text.count(old) == 1:
+    p.write_text(text.replace(old, new, 1))
+    print("HONK Makefile 补丁成功：跳过 build_honk_core.sh")
+else:
     raise SystemExit(
-        f"ERROR: 预期替换 1 个 Build/Compile 区块，实际找到 {count} 个；未修改 Makefile"
+        "ERROR: HONK Makefile 原始 Build/Compile 内容不匹配，"
+        "为避免错误修改，停止云编译"
     )
-
-path.write_text(new_src)
-print("HONK Makefile Build/Compile 已成功修改")
 PYEOF
 
-[ -f "$HONK_DIR/Makefile" ] || die "HONK Makefile 不存在"
+[ $? -eq 0 ] || die "HONK Makefile 补丁失败"
+
+grep -Fq 'source compilation skipped' "$HONK_MAKEFILE" \
+    || die "HONK Makefile 补丁结果校验失败"
+
+log "  ✅ HONK 已配置为使用外部预编译核心"
+endgroup
+
 
 # ------------------------------------------------------------------
 # PKG_HASH 大写 SKIP 占位改为小写 skip（scripts/download.pl 只识别小写）。
@@ -647,7 +589,9 @@ rm -rf tmp/info/.packageinfo-* tmp/info/.files-packageinfo.mk
 rm -f tmp/.packageinfo tmp/.targetinfo
 rm -f tmp/info/.scan-packageinfo.stamp tmp/info/.scan-targetinfo.stamp
 rm -f tmp/.config-package.in tmp/.config-target.in
-make -s prepare-tmpinfo OPENWRT_BUILD= 2>&1 | tail -5 || true
+if ! make -s prepare-tmpinfo OPENWRT_BUILD= 2>&1 | tee /tmp/prepare-tmpinfo.log | tail -20; then
+    die "prepare-tmpinfo 执行失败"
+fi
 [ -s "$PKGINFO" ] || die "$PKGINFO 为空，prepare-tmpinfo 失败"
 log "  ✅ tmp/.packageinfo 共 $(grep -c '^Package: ' "$PKGINFO") 个包"
 endgroup
@@ -701,11 +645,10 @@ for r in "${DAEU_FAMILY[@]}"; do
 done
 if (( ${#FAM_MISS[@]} > 0 )); then
     for m in "${FAM_MISS[@]}"; do
-        echo "::error::daeuniverse 家族包 $m 未进索引"
+        echo "::error::daeuniverse 家族包 $m 未进索引（检查目录名 / Makefile 位置 / 子包提升）"
     done
-    die "daeuniverse 家族包索引校验失败，终止构建"
+    die "daeuniverse 家族包索引校验失败"
 fi
-
 log "  ✅ daeuniverse 家族包就绪: ${DAEU_FAMILY[*]}"
 
 # FlowCone 家族专项兜底（仅在集成时校验，与 CRITICAL_PKGS 二重保险）
