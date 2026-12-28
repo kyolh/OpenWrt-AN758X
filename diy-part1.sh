@@ -306,197 +306,234 @@ else
 fi
 
 # ------------------------------------------------------------------
-# 预放 honk-core.bin：自动获取 6106757-lab/honk-inbound 最新 release
-# （含 rc / pre-release），按固件目标架构 + 内核版本匹配 tarball，带版本缓存。
-#
-# 机制：files/honk-core.bin 存在且无 .stamp 时，build_honk_core.sh
-#       会检测到并 exit 0，完全跳过 zig/bpf-linker/cargo 编译；
-#       随后 Makefile 自动将其安装为 /usr/bin/honk-core
-#
-# 交接协议：python 把 tag/url 分别写入独立文件，避免
-# stdout 解析 / IFS 分割歧义（前几轮故障根因）
+# 预放 honk-core.bin：使用 QiuSimons/luci-app-daeuniverse 官方 Actions 产物。
+# 下载同一次官方构建上传的 honk-core.bin + honk-core.bin.stamp；
+# 对 workflow run、artifact ZIP SHA256、stamp 元数据、静态 ELF 架构逐项校验。
+# 任意校验失败均终止，不回退本地编译，也不删除 stamp。
 # ------------------------------------------------------------------
-readonly HONK_REPO="6106757-lab/honk-inbound"
+group "预放 honk-core.bin（QiuSimons 官方 Actions）"
+
+readonly HONK_REPO="QiuSimons/luci-app-daeuniverse"
 HONK_DIR="$PKG_DIR/honk"
 HONK_OUT="$HONK_DIR/files/honk-core.bin"
+HONK_STAMP_OUT="$HONK_OUT.stamp"
 
-# --- 1. 推断固件目标架构 + 内核版本 ---
+[ -f "$HONK_DIR/Makefile" ] || die "缺少 $HONK_DIR/Makefile，无法验证 HONK 官方构建元数据"
+[ -f "$HONK_DIR/build_honk_core.sh" ] || die "缺少 honk/build_honk_core.sh"
+[ -f "$HONK_DIR/honk_toolchain.sh" ] || die "缺少 honk/honk_toolchain.sh"
+
+# 识别固件目标架构；不能使用 runner 的 uname -m。
 HONK_ARCH="$(detect_target_arch)"
 case "$HONK_ARCH" in
-    aarch64|x86_64) ;;   # release 里仅提供这两种 musl target
-    *) log "  ⚠ 推断出架构 $HONK_ARCH 无对应 release，回退 aarch64"; HONK_ARCH="aarch64" ;;
+    aarch64|aarch64_generic)
+        HONK_ARTIFACT_ARCH="aarch64_generic"
+        HONK_RUST_TARGET="aarch64-unknown-linux-musl"
+        HONK_ELF_EXPECT="ARM aarch64"
+        ;;
+    x86_64)
+        HONK_ARTIFACT_ARCH="x86_64"
+        HONK_RUST_TARGET="x86_64-unknown-linux-musl"
+        HONK_ELF_EXPECT="x86-64"
+        ;;
+    *)
+        die "当前固件目标架构 $HONK_ARCH 不在 QiuSimons 官方 HONK 产物支持范围（aarch64_generic / x86_64）"
+        ;;
 esac
-KVER="$(detect_target_kver)"
+KVER="官方架构产物（不按内核版本分档）"
 
-# 版本缓存标记按架构命名，避免同仓库出多架构固件时缓存互相污染
-HONK_VER_FILE="$HONK_DIR/files/.honk-version-${HONK_ARCH}"
+HONK_SRC_URL="$(sed -n 's/^[[:space:]]*HONK_SRC_URL:=//p' "$HONK_DIR/Makefile" | head -n 1)"
+HONK_SRC_VERSION="$(sed -n 's/^[[:space:]]*HONK_SRC_VERSION:=//p' "$HONK_DIR/Makefile" | head -n 1)"
+[ -n "$HONK_SRC_URL" ] && [ -n "$HONK_SRC_VERSION" ] \
+    || die "honk/Makefile 缺少 HONK_SRC_URL 或 HONK_SRC_VERSION"
 
-if [ -s "$HONK_OUT" ] && [ -f "$HONK_VER_FILE" ]; then
-    log "  ↷ honk-core.bin 已存在（缓存版本 $(cat "$HONK_VER_FILE")），跳过查询与下载"
-    HONK_TAG="$(cat "$HONK_VER_FILE")"
-else
-    group "预放 honk-core.bin（自动获取最新 release）"
-    log "  🎯 固件目标架构: $HONK_ARCH"
-    log "  🎯 固件内核大版本: ${KVER:-未知（走默认优先级 6.12 → 6.6）}"
+command -v curl >/dev/null 2>&1 || die "缺少 curl，无法下载 QiuSimons 官方 Actions 产物"
+command -v python3 >/dev/null 2>&1 || die "缺少 python3，无法解析 GitHub Actions API"
+command -v unzip >/dev/null 2>&1 || die "缺少 unzip，无法解压官方 Actions 产物"
+command -v file >/dev/null 2>&1 || die "缺少 file，无法校验 HONK ELF 架构"
 
-    # --- 2. 查询最新 release（含 pre-release / rc）---
-    #    releases/latest 只返回正式版会漏掉 rc，故用列表接口取第一个
-    API_URL="https://api.github.com/repos/${HONK_REPO}/releases?per_page=5"
+HONK_TMP="$(mktemp -d /tmp/qiusimons-honk.XXXXXX)"
+trap 'rm -rf "$HONK_TMP"' EXIT
 
-    # 公开仓库无需 Token；若 workflow 显式传入 Token，则用于提高 API 限额。
-    AUTH_ARGS=()
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-        AUTH_ARGS=(-H "Authorization: Bearer $GITHUB_TOKEN")
-    elif [ -n "${GH_TOKEN:-}" ]; then
-        AUTH_ARGS=(-H "Authorization: Bearer $GH_TOKEN")
-    fi
-
-    # 先保存响应正文并检查 HTTP 状态，避免 403 响应被交给 JSON 解析器。
-    API_FILE="/tmp/honk_releases.json"
-    API_OK=0
+# 公共仓库 API 无需 PAT。避免把当前仓库作用域的 GITHUB_TOKEN
+# 发送给另一个公开仓库，下载和 API 查询均使用匿名请求。
+honk_api_get() {
+    local url="$1" output="$2"
+    local attempt http_code curl_rc api_message
 
     for attempt in 1 2 3; do
-        CURL_RC=0
-
-        HTTP_CODE="$(curl -sS -L -o "$API_FILE" -w '%{http_code}' \
+        curl_rc=0
+        http_code="$(curl -sS -L --connect-timeout 20 --max-time 120 \
+            -o "$output" -w '%{http_code}' \
             -H 'Accept: application/vnd.github+json' \
             -H 'X-GitHub-Api-Version: 2022-11-28' \
-            "${AUTH_ARGS[@]}" "$API_URL")" || CURL_RC=$?
+            "$url")" || curl_rc=$?
 
-        if [[ "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
-            if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$API_FILE" 2>/dev/null; then
-                API_OK=1
-                break
-            fi
-
-            die "GitHub API 返回 HTTP ${HTTP_CODE}，但响应不是有效 JSON；响应开头：$(head -c 300 "$API_FILE" 2>/dev/null)"
+        if [[ "$http_code" =~ ^2[0-9][0-9]$ ]]; then
+            python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$output" 2>/dev/null \
+                || die "GitHub API 返回 HTTP $http_code，但正文不是有效 JSON：$url"
+            return 0
         fi
 
-        API_MESSAGE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("message", "") if isinstance(d,dict) else "")' "$API_FILE" 2>/dev/null || true)"
-
-        if [ "$HTTP_CODE" = "403" ]; then
-            die "GitHub API HTTP 403：${API_MESSAGE:-未提供错误说明}。公开仓库不要求个人 Token；如遇 API 限流，可在执行本脚本的 Actions step 显式传入 GITHUB_TOKEN。"
-        elif [ "$HTTP_CODE" = "401" ]; then
-            die "GitHub API HTTP 401：Token 无效或权限不足。请检查 workflow 传入的 GITHUB_TOKEN。"
-        elif [[ "$HTTP_CODE" =~ ^4[0-9][0-9]$ ]] && [ "$HTTP_CODE" != "429" ]; then
-            die "GitHub API 请求失败：HTTP ${HTTP_CODE}；${API_MESSAGE:-无错误正文}"
+        api_message="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("message", "") if isinstance(d,dict) else "")' "$output" 2>/dev/null || true)"
+        if [ "$http_code" = "403" ]; then
+            die "GitHub API HTTP 403：${api_message:-可能触发匿名 API 限流}。本步骤不会使用跨仓库 PAT。"
+        elif [[ "$http_code" =~ ^4[0-9][0-9]$ ]] && [ "$http_code" != "429" ]; then
+            die "GitHub API 请求失败：HTTP ${http_code:-未知}；${api_message:-$url}"
         fi
 
         if (( attempt < 3 )); then
-            log "  ↻ GitHub API 请求失败（HTTP ${HTTP_CODE:-未知}，curl rc=${CURL_RC}），$(( attempt * 10 ))s 后重试…"
-            sleep $(( attempt * 10 ))
+            log "  ↻ GitHub API 请求失败（HTTP ${http_code:-未知}，curl rc=${curl_rc}），$((attempt * 10))s 后重试…"
+            sleep $((attempt * 10))
         fi
     done
+    die "GitHub API 连续请求失败：$url（HTTP ${http_code:-未知}，curl rc=${curl_rc}）"
+}
 
-    [ "$API_OK" -eq 1 ] || die "GitHub API 连续请求失败（HTTP ${HTTP_CODE:-未知}，curl rc=${CURL_RC}）：$API_URL"
+log "  🎯 固件目标架构: $HONK_ARCH；官方 artifact: $HONK_ARTIFACT_ARCH"
+log "  🔎 查询 $HONK_REPO 的官方 build-packages.yml 成功构建记录"
 
-    JSON="$(cat "$API_FILE")"
+# 只选择官方 build-packages.yml 在 master 分支上的成功运行。
+# stamp 还会校验 Makefile revision 和两份构建脚本哈希，防止复用过期核心。
+HONK_RUNS_JSON="$HONK_TMP/workflow-runs.json"
+HONK_RUN_META="$HONK_TMP/run-meta.txt"
+HONK_API_BASE="https://api.github.com/repos/${HONK_REPO}"
+honk_api_get \
+    "$HONK_API_BASE/actions/workflows/build-packages.yml/runs?branch=master&per_page=50" \
+    "$HONK_RUNS_JSON"
 
-    # --- 3. 解析 JSON：写入临时 py 文件执行，结果落盘为独立文件 ---
-    # 选择规则（-6.12-/-6.6- 表示"适用于该内核及以上"，BPF CO-RE 高版本兼容）：
-    #   固件内核 >= 6.12        → 尝试顺序 6.12 → 6.6
-    #   固件内核 >= 6.6 且<6.12 → 尝试顺序 6.6 → 6.12
-    #   内核未知                → 默认 6.12 → 6.6
-    #   以上均无匹配            → 兜底任意 -full 变体
-    cat > /tmp/honk_parse.py <<'PYEOF'
-import sys, json
+python3 - "$HONK_RUNS_JSON" > "$HONK_RUN_META" <<'PYTHON'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+runs = [r for r in data.get("workflow_runs", [])
+        if r.get("path") == ".github/workflows/build-packages.yml"
+        and r.get("head_branch") == "master"
+        and r.get("conclusion") == "success"]
+runs.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+if not runs:
+    raise SystemExit("No successful official build-packages.yml run found on master")
+r = runs[0]
+for value in (r.get("id", ""), r.get("run_number", ""), r.get("head_sha", "")):
+    print(value)
+PYTHON
 
-api_file, arch, kver = sys.argv[1], sys.argv[2], sys.argv[3]
+mapfile -t HONK_RUN_FIELDS < "$HONK_RUN_META"
+[ "${#HONK_RUN_FIELDS[@]}" -eq 3 ] || die "无法解析 QiuSimons 官方 workflow run 信息"
+RUN_ID="${HONK_RUN_FIELDS[0]}"
+RUN_NUMBER="${HONK_RUN_FIELDS[1]}"
+RUN_HEAD_SHA="${HONK_RUN_FIELDS[2]}"
+[ -n "$RUN_ID" ] && [ -n "$RUN_HEAD_SHA" ] || die "官方 workflow run 信息不完整"
 
-with open(api_file) as f:
-    rels = json.load(f)
-if not rels:
-    sys.exit(1)
+HONK_ARTIFACTS_JSON="$HONK_TMP/artifacts.json"
+honk_api_get "$HONK_API_BASE/actions/runs/${RUN_ID}/artifacts?per_page=100" "$HONK_ARTIFACTS_JSON"
 
-rel = rels[0]  # 最新一个（含 pre-release / rc）
-tag = rel["tag_name"]
+HONK_ARTIFACT_META="$HONK_TMP/artifact-meta.txt"
+python3 - "$HONK_ARTIFACTS_JSON" "$HONK_ARTIFACT_ARCH" > "$HONK_ARTIFACT_META" <<'PYTHON'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+expected = "honk-core-" + sys.argv[2]
+items = [a for a in data.get("artifacts", [])
+         if a.get("name") == expected and not a.get("expired", True)]
+items.sort(key=lambda a: a.get("created_at", ""), reverse=True)
+if not items:
+    raise SystemExit("The successful workflow run has no unexpired artifact named " + expected)
+a = items[0]
+print(a.get("id", ""))
+print(a.get("digest", ""))
+PYTHON
 
+mapfile -t HONK_ARTIFACT_FIELDS < "$HONK_ARTIFACT_META"
+[ "${#HONK_ARTIFACT_FIELDS[@]}" -eq 2 ] || die "无法解析官方 HONK artifact 信息"
+ARTIFACT_ID="${HONK_ARTIFACT_FIELDS[0]}"
+ARTIFACT_DIGEST="${HONK_ARTIFACT_FIELDS[1]}"
+[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || die "官方 HONK artifact ID 无效：$ARTIFACT_ID"
+[[ "$ARTIFACT_DIGEST" =~ ^sha256:[0-9a-fA-F]{64}$ ]] \
+    || die "GitHub API 未提供有效 SHA256 artifact digest：$ARTIFACT_DIGEST"
 
-def kver_tuple(s):
-    return tuple(int(x) for x in s.split("."))
+HONK_ZIP="$HONK_TMP/honk-core-${HONK_ARTIFACT_ARCH}.zip"
+log "  ⤓ 下载官方 artifact：honk-core-${HONK_ARTIFACT_ARCH}（run #${RUN_NUMBER}）"
+retry 1 3 curl -fSL --retry 2 --connect-timeout 20 --max-time 300 \
+    -o "$HONK_ZIP" \
+    "$HONK_API_BASE/actions/artifacts/${ARTIFACT_ID}/zip"
 
+EXPECTED_ZIP_SHA="${ARTIFACT_DIGEST#sha256:}"
+ACTUAL_ZIP_SHA="$(sha256sum "$HONK_ZIP" | awk '{print $1}')"
+[ "$ACTUAL_ZIP_SHA" = "$EXPECTED_ZIP_SHA" ] \
+    || die "官方 artifact ZIP SHA256 不匹配：期望 $EXPECTED_ZIP_SHA，实际 $ACTUAL_ZIP_SHA"
+unzip -tq "$HONK_ZIP" >/dev/null || die "官方 artifact ZIP 完整性检查失败"
 
-def pick(pred):
-    for a in rel.get("assets", []):
-        n = a["name"]
-        if (
-            "honk-core" in n
-            and arch in n
-            and n.endswith(".tar.gz")
-            and pred(n)
-        ):
-            return a["browser_download_url"]
-    return ""
+HONK_EXTRACT="$HONK_TMP/extracted"
+mkdir -p "$HONK_EXTRACT"
+unzip -q "$HONK_ZIP" -d "$HONK_EXTRACT"
+mapfile -t HONK_CORE_FILES < <(find "$HONK_EXTRACT" -type f -name honk-core.bin -print)
+mapfile -t HONK_STAMP_FILES < <(find "$HONK_EXTRACT" -type f -name honk-core.bin.stamp -print)
+[ "${#HONK_CORE_FILES[@]}" -eq 1 ] \
+    || die "官方 artifact 中 honk-core.bin 数量异常：${#HONK_CORE_FILES[@]}"
+[ "${#HONK_STAMP_FILES[@]}" -eq 1 ] \
+    || die "官方 artifact 中 honk-core.bin.stamp 数量异常：${#HONK_STAMP_FILES[@]}"
+HONK_CORE_SRC="${HONK_CORE_FILES[0]}"
+HONK_STAMP_SRC="${HONK_STAMP_FILES[0]}"
+[ "$(dirname "$HONK_CORE_SRC")" = "$(dirname "$HONK_STAMP_SRC")" ] \
+    || die "官方 artifact 中 binary 和 stamp 不在同一目录"
+[ -s "$HONK_CORE_SRC" ] && [ -s "$HONK_STAMP_SRC" ] \
+    || die "官方 artifact 中 binary 或 stamp 为空"
 
+# 按 QiuSimons build_honk_core.sh 的 format=2 协议重算 stamp，
+# 逐字段验证源码 URL/revision、目标 triple、构建脚本哈希及 binary 哈希。
+HONK_EXPECTED_STAMP="$HONK_TMP/expected.stamp"
+{
+    printf '%s\n' \
+        'format=2' \
+        'core=honk' \
+        "source_url=$HONK_SRC_URL" \
+        "revision=$HONK_SRC_VERSION" \
+        "target=$HONK_RUST_TARGET" \
+        "recipe=$(sha256sum "$HONK_DIR/build_honk_core.sh" | awk '{print $1}')" \
+        "toolchain_recipe=$(sha256sum "$HONK_DIR/honk_toolchain.sh" | awk '{print $1}')" \
+        'RUSTFLAGS=' \
+        'CARGO_ENCODED_RUSTFLAGS='
+    printf 'sha256=%s\n' "$(sha256sum "$HONK_CORE_SRC" | awk '{print $1}')"
+} > "$HONK_EXPECTED_STAMP"
 
-url = ""
-
-if kver:
-    try:
-        if kver_tuple(kver) >= (6, 12):
-            order = ("6.12", "6.6")
-        elif kver_tuple(kver) >= (6, 6):
-            order = ("6.6", "6.12")
-        else:
-            order = ("6.12", "6.6")
-    except ValueError:
-        order = ("6.12", "6.6")
-else:
-    order = ("6.12", "6.6")
-
-for kv in order:
-    url = pick(lambda n, kv=kv: "-{}-".format(kv) in n)
-    if url:
-        break
-
-# 兜底任意 -full 变体
-if not url:
-    url = pick(lambda n: "-full" in n)
-
-# 结果分别写入独立文件，彻底规避 stdout 解析 / IFS 分割歧义
-with open("/tmp/honk_tag.txt", "w") as f:
-    f.write(tag)
-with open("/tmp/honk_url.txt", "w") as f:
-    f.write(url)
-PYEOF
-
-    # JSON 落盘为文件再传给 python，避免 shell 变量/管道传大文本的问题
-    printf '%s' "$JSON" > /tmp/honk_releases.json
-    python3 /tmp/honk_parse.py /tmp/honk_releases.json "$HONK_ARCH" "$KVER" \
-        || die "GitHub API 返回的 release 列表为空或解析失败"
-    HONK_TAG="$(cat /tmp/honk_tag.txt)"
-    HONK_URL="$(cat /tmp/honk_url.txt)"
-    [ -n "$HONK_TAG" ] || die "GitHub API 解析失败：未取得 release tag"
-    [ -n "$HONK_URL" ] || die "release ${HONK_TAG} 中未找到 ${HONK_ARCH} 架构（内核 ${KVER:-任意}）的 honk-core tarball"
-    log "  ⤓ 最新版本: $HONK_TAG"
-
-    # --- 4. 下载 ---
-    log "  ⤓ 下载: $(basename "$HONK_URL")"
-    retry 1 3 curl -fSL --retry 3 -o /tmp/honk-core.tar.gz "$HONK_URL"
-
-    # --- 5. 解压提取 honk-core ---
-    rm -rf /tmp/honkpkg && mkdir -p /tmp/honkpkg
-    tar -xzf /tmp/honk-core.tar.gz -C /tmp/honkpkg
-    core="$(find /tmp/honkpkg -type f -name honk-core -print -quit)"
-    [ -n "$core" ] || die "tarball 内未找到 honk-core，release 结构可能已变"
-
-    # 校验下载的二进制架构与目标一致（防手滑装错架构）
-    if command -v file >/dev/null 2>&1; then
-        file "$core" | grep -qi "$HONK_ARCH" \
-            || log "  ⚠ 警告：二进制架构校验未通过（$(file -b "$core" | cut -c1-80)），请人工确认"
-    fi
-
-    mkdir -p "$HONK_DIR/files"
-    install -m 0755 "$core" "$HONK_OUT"
-
-    # 关键：删除 stamp，确保 build_honk_core.sh 走 "no stamp → skip" 分支
-    rm -f "$HONK_DIR/files/honk-core.bin.stamp"
-    # 写入版本缓存标记
-    echo "$HONK_TAG" > "$HONK_VER_FILE"
-
-    log "  ✅ 已预放 honk-core.bin @ $HONK_TAG ($(du -h "$HONK_OUT" | cut -f1))"
-    endgroup
+if ! cmp -s "$HONK_EXPECTED_STAMP" "$HONK_STAMP_SRC"; then
+    echo "===== 期望的 honk-core.bin.stamp =====" >&2
+    cat "$HONK_EXPECTED_STAMP" >&2
+    echo "===== 官方产物中的 honk-core.bin.stamp =====" >&2
+    cat "$HONK_STAMP_SRC" >&2
+    die "官方 HONK stamp 与当前 Makefile / 构建脚本 / binary 不匹配，拒绝使用旧核心"
 fi
+
+HONK_FILE_DESC="$(file -b "$HONK_CORE_SRC")" || die "file 无法识别官方 HONK binary"
+case "$HONK_FILE_DESC" in
+    *interpreter*|*dynamically\ linked*) die "官方 HONK binary 不是静态链接：$HONK_FILE_DESC" ;;
+esac
+case "$HONK_FILE_DESC" in
+    ELF*statically\ linked*|ELF*static-pie\ linked*) ;;
+    *) die "官方 HONK binary 不是可接受的静态 ELF：$HONK_FILE_DESC" ;;
+esac
+case "$HONK_FILE_DESC" in
+    *"$HONK_ELF_EXPECT"*) ;;
+    *) die "官方 HONK binary 架构不匹配：期望 $HONK_ELF_EXPECT，实际 $HONK_FILE_DESC" ;;
+esac
+
+mkdir -p "$HONK_DIR/files"
+HONK_TMP_BIN="$(mktemp "$HONK_OUT.tmp.XXXXXX")"
+HONK_TMP_STAMP="$(mktemp "$HONK_STAMP_OUT.tmp.XXXXXX")"
+install -m 0755 "$HONK_CORE_SRC" "$HONK_TMP_BIN"
+install -m 0644 "$HONK_STAMP_SRC" "$HONK_TMP_STAMP"
+mv -f "$HONK_TMP_BIN" "$HONK_OUT"
+mv -f "$HONK_TMP_STAMP" "$HONK_STAMP_OUT"
+
+# 清掉旧版下载逻辑留下的版本缓存标记；不动官方 stamp。
+rm -f "$HONK_DIR/files"/.honk-version-*
+HONK_TAG="QiuSimons Actions #${RUN_NUMBER} (${RUN_HEAD_SHA:0:12})"
+log "  ✅ 官方 HONK 核心已就位：$HONK_FILE_DESC"
+log "  ✅ binary SHA256: $(sha256sum "$HONK_OUT" | awk '{print $1}')"
+log "  ✅ 官方 stamp 已保留：$HONK_STAMP_OUT"
+endgroup
+
+
 
 # ------------------------------------------------------------------
 # PKG_HASH 大写 SKIP 占位改为小写 skip（scripts/download.pl 只识别小写）。
