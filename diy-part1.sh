@@ -490,13 +490,85 @@ PYEOF
     install -m 0755 "$core" "$HONK_OUT"
 
     # 关键：删除 stamp，确保 build_honk_core.sh 走 "no stamp → skip" 分支
-    rm -f "$HONK_DIR/files/honk-core.bin.stamp"
+    #rm -f "$HONK_DIR/files/honk-core.bin.stamp"
     # 写入版本缓存标记
     echo "$HONK_TAG" > "$HONK_VER_FILE"
 
     log "  ✅ 已预放 honk-core.bin @ $HONK_TAG ($(du -h "$HONK_OUT" | cut -f1))"
     endgroup
 fi
+# ================================================================
+# 验证外部预编译 HONK，并给 QiuSimons Makefile 安装旁路打标
+# 注意：此标记与 QiuSimons 的 .stamp 完全独立，不伪造上游构建元数据。
+# ================================================================
+group "验证 HONK 预编译核心并配置 Makefile 旁路"
+
+[ -s "$HONK_OUT" ] || die "HONK 预编译文件不存在或为空：$HONK_OUT"
+[ -f "$HONK_VER_FILE" ] || die "HONK 版本缓存标记不存在：$HONK_VER_FILE"
+command -v file >/dev/null 2>&1 || die "构建环境缺少 file 命令，无法验证 HONK ELF"
+
+HONK_FILE_DESC="$(file -b "$HONK_OUT")"
+
+case "$HONK_ARCH:$HONK_FILE_DESC" in
+    aarch64:*"ARM aarch64"*) ;;
+    x86_64:*"x86-64"*) ;;
+    *) die "HONK ELF 架构不匹配：目标=$HONK_ARCH，实际=$HONK_FILE_DESC" ;;
+esac
+
+case "$HONK_FILE_DESC" in
+    *interpreter*|*dynamically\ linked*)
+        die "HONK 不是静态链接二进制：$HONK_FILE_DESC"
+        ;;
+    *statically\ linked*|*static-pie\ linked*)
+        ;;
+    *)
+        die "无法确认 HONK 为静态链接二进制：$HONK_FILE_DESC"
+        ;;
+esac
+
+HONK_SHA256="$(sha256sum "$HONK_OUT" | awk '{print $1}')"
+HONK_MARKER="$HONK_DIR/files/.honk-prebuilt-verified"
+HONK_MARKER_TMP="${HONK_MARKER}.tmp"
+
+{
+    printf 'arch=%s\n' "$HONK_ARCH"
+    printf 'tag=%s\n' "$(cat "$HONK_VER_FILE")"
+    printf 'sha256=%s\n' "$HONK_SHA256"
+} > "$HONK_MARKER_TMP"
+
+mv -f "$HONK_MARKER_TMP" "$HONK_MARKER"
+
+define Build/Compile
+	@set -eu; \
+	BIN="$(CURDIR)/files/honk-core.bin"; \
+	MARKER="$(CURDIR)/files/.honk-prebuilt-verified"; \
+	if [ -s "$$BIN" ] && [ -s "$$MARKER" ]; then \
+		echo "===== 验证外部预编译 HONK ====="; \
+		EXPECT_ARCH="$$(sed -n 's/^arch=//p' "$$MARKER")"; \
+		EXPECT_SHA="$$(sed -n 's/^sha256=//p' "$$MARKER")"; \
+		ACTUAL_SHA="$$(sha256sum "$$BIN" | awk '{print $$1}')"; \
+		FILE_DESC="$$(file -b "$$BIN")"; \
+		[ "$$EXPECT_ARCH" = "$(ARCH)" ] || { echo "ERROR: HONK 架构标记不匹配"; exit 1; }; \
+		[ -n "$$EXPECT_SHA" ] && [ "$$EXPECT_SHA" = "$$ACTUAL_SHA" ] || { echo "ERROR: HONK SHA256 不匹配"; exit 1; }; \
+		case "$$EXPECT_ARCH:$$FILE_DESC" in \
+			aarch64:*"ARM aarch64"*) ;; \
+			x86_64:*"x86-64"*) ;; \
+			*) echo "ERROR: HONK ELF 架构不匹配: $$FILE_DESC"; exit 1 ;; \
+		esac; \
+		case "$$FILE_DESC" in \
+			*interpreter*|*dynamically\ linked*) echo "ERROR: HONK 不是静态链接文件"; exit 1 ;; \
+			*statically\ linked*|*static-pie\ linked*) ;; \
+			*) echo "ERROR: 无法确认 HONK 静态链接状态"; exit 1 ;; \
+		esac; \
+		echo "使用经过验证的外部预编译 HONK"; \
+	else \
+		echo "未发现外部预编译标记，调用 QiuSimons 源码编译"; \
+		"$(CURDIR)/build_honk_core.sh" --if-needed "$(ARCH)" "$$BIN"; \
+	fi
+	$(INSTALL_DIR) "$(PKG_INSTALL_DIR)/bin"
+	$(INSTALL_BIN) "$(CURDIR)/files/honk-core.bin" "$(PKG_INSTALL_DIR)/bin/honk-core"
+endef
+
 
 # ------------------------------------------------------------------
 # PKG_HASH 大写 SKIP 占位改为小写 skip（scripts/download.pl 只识别小写）。
