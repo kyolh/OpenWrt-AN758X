@@ -564,7 +564,7 @@ replacement = r'''define Build/Compile
 		EXPECT_ARCH="$$(sed -n 's/^arch=//p' "$$MARKER")"; \
 		EXPECT_SHA="$$(sed -n 's/^sha256=//p' "$$MARKER")"; \
 		ACTUAL_SHA="$$(sha256sum "$$BIN" | awk '{print $$1}')"; \
-		FILE_DESC="$$(file -b "$$BIN")"; \
+		FILE_DESC=`file -b "$$BIN"`; \
 		[ "$$EXPECT_ARCH" = "$(ARCH)" ] || { echo "ERROR: HONK 架构标记不匹配"; exit 1; }; \
 		[ -n "$$EXPECT_SHA" ] && [ "$$EXPECT_SHA" = "$$ACTUAL_SHA" ] || { echo "ERROR: HONK SHA256 不匹配"; exit 1; }; \
 		case "$$EXPECT_ARCH:$$FILE_DESC" in \
