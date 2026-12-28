@@ -579,8 +579,14 @@ replacement = r'''define Build/Compile
 		esac; \
 		echo "使用经过验证的外部预编译 HONK"; \
 	else \
-		echo "未发现外部预编译标记，调用 QiuSimons 源码编译"; \
-		"$(CURDIR)/build_honk_core.sh" --if-needed "$(ARCH)" "$$BIN"; \
+		echo "ERROR: 外部预编译 HONK 文件或验证标记缺失"; \
+		echo "BIN=$$BIN"; \
+		echo "MARKER=$$MARKER"; \
+		echo "===== files 目录状态 ====="; \
+		ls -lah "$(CURDIR)/files/" || true; \
+		[ -s "$$BIN" ] || echo "ERROR: HONK 二进制不存在或为空"; \
+		[ -s "$$MARKER" ] || echo "ERROR: HONK 验证标记不存在或为空"; \
+		exit 1; \
 	fi
 	$(INSTALL_DIR) "$(PKG_INSTALL_DIR)/bin"
 	$(INSTALL_BIN) "$(CURDIR)/files/honk-core.bin" "$(PKG_INSTALL_DIR)/bin/honk-core"
