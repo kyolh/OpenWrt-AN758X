@@ -538,7 +538,24 @@ HONK_MARKER_TMP="${HONK_MARKER}.tmp"
 
 mv -f "$HONK_MARKER_TMP" "$HONK_MARKER"
 
-define Build/Compile
+# ================================================================
+# 自动修改 QiuSimons honk/Makefile
+# 让经过验证的外部预编译核心绕过源码编译
+# ================================================================
+
+python3 - "$HONK_DIR/Makefile" <<'PYEOF'
+import pathlib
+import re
+import sys
+
+path = pathlib.Path(sys.argv[1])
+
+if not path.is_file():
+    raise SystemExit(f"ERROR: 找不到 HONK Makefile: {path}")
+
+src = path.read_text()
+
+replacement = r'''define Build/Compile
 	@set -eu; \
 	BIN="$(CURDIR)/files/honk-core.bin"; \
 	MARKER="$(CURDIR)/files/.honk-prebuilt-verified"; \
@@ -567,8 +584,21 @@ define Build/Compile
 	fi
 	$(INSTALL_DIR) "$(PKG_INSTALL_DIR)/bin"
 	$(INSTALL_BIN) "$(CURDIR)/files/honk-core.bin" "$(PKG_INSTALL_DIR)/bin/honk-core"
-endef
+endef'''
 
+pattern = re.compile(r"(?ms)^define Build/Compile\s*\n.*?^endef(?=\n|$)")
+new_src, count = pattern.subn(lambda _: replacement, src)
+
+if count != 1:
+    raise SystemExit(
+        f"ERROR: 预期替换 1 个 Build/Compile 区块，实际找到 {count} 个；未修改 Makefile"
+    )
+
+path.write_text(new_src)
+print("HONK Makefile Build/Compile 已成功修改")
+PYEOF
+
+[ -f "$HONK_DIR/Makefile" ] || die "HONK Makefile 不存在"
 
 # ------------------------------------------------------------------
 # PKG_HASH 大写 SKIP 占位改为小写 skip（scripts/download.pl 只识别小写）。
