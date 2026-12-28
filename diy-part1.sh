@@ -701,9 +701,11 @@ for r in "${DAEU_FAMILY[@]}"; do
 done
 if (( ${#FAM_MISS[@]} > 0 )); then
     for m in "${FAM_MISS[@]}"; do
-        echo "::error::daeuniverse 家族包 $m 未进索引（检查目录名 / Makefile 位置 / 子包提升）"
+        echo "::error::daeuniverse 家族包 $m 未进索引"
     done
+    die "daeuniverse 家族包索引校验失败，终止构建"
 fi
+
 log "  ✅ daeuniverse 家族包就绪: ${DAEU_FAMILY[*]}"
 
 # FlowCone 家族专项兜底（仅在集成时校验，与 CRITICAL_PKGS 二重保险）
