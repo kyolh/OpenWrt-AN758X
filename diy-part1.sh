@@ -537,7 +537,14 @@ HONK_MARKER_TMP="${HONK_MARKER}.tmp"
 } > "$HONK_MARKER_TMP"
 
 mv -f "$HONK_MARKER_TMP" "$HONK_MARKER"
+[ -s "$HONK_OUT" ] || die "HONK 二进制最终检查失败：$HONK_OUT"
+[ -s "$HONK_MARKER" ] || die "HONK 验证标记最终检查失败：$HONK_MARKER"
 
+log "HONK 最终文件检查："
+ls -lah "$HONK_DIR/files/"
+
+log "HONK 标记内容："
+cat "$HONK_MARKER"
 # ================================================================
 # 自动修改 QiuSimons honk/Makefile
 # 让经过验证的外部预编译核心绕过源码编译
